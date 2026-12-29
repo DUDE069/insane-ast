@@ -1,0 +1,38 @@
+# INSANE Assistant - Runtime Packages
+# Install core runtime dependencies with: pip install -r Requirements.txt
+
+# Google Gemini AI & environment config
+google-genai>=1.0.0
+python-dotenv>=1.0.0
+
+# Voice input & audio processing
+sounddevice>=0.4.6
+numpy>=1.26.0
+
+# Text-to-speech (Windows SAPI5)
+pyttsx3>=2.90
+
+# Global hotkeys & kill switch
+keyboard>=0.13.5
+
+# Notch bridge WebSocket server
+websockets>=13.0
+
+# System, window, and desktop automation
+psutil==6.0.0
+pygetwindow==0.0.9
+pyautogui==0.9.54
+comtypes>=1.4.0
+
+# HTTP requests (news feed)
+requests==2.32.3
+
+# Fuzzy intent / window matching (used by ai_assistant.py & stt_engine.py)
+fuzzywuzzy==0.18.0
+python-Levenshtein==0.25.1
+
+# Optional offline / enhancement packages (lazy-loaded on demand):
+# faster-whisper>=1.0.0   # Offline multilingual STT fallback (WHISPER_MODEL=base)
+# mss>=9.0.0              # Fast screen capture for desktop_automation (falls back to Pillow)
+# Pillow>=10.0.0          # Image fallback for desktop_automation/screen_capture.py
+# pyperclip>=1.8.2        # Clipboard helper for relay_bridge.py (falls back to tkinter)

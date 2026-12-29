@@ -1,0 +1,37 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+debug_session.log
+insane_log.txt
+insane_log.txt.old
+
+# Python & virtualenvs
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# Node / Rust / Build artifacts
+node_modules/
+src-tauri/target/
+target/
+dist/
+build/
+
+# Binaries & archives
+*.exe
+*.msi
+*.zip
+
+# Runtime user caches & queues
+data/start_apps_cache.json
+data/pending_cloud_jobs.json
+
+# Temporary agent/reference artifacts
+.tmp_reference/
+.agent/

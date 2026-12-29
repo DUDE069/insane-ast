@@ -1,0 +1,185 @@
+"""Live-log command routing regression tests (mocked side effects, no mic/network/GUI)."""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import ai_assistant as ai
+
+
+class _Proc:
+    def __init__(self, returncode=0, stdout="SUCCESS", stderr=""):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def route(text: str):
+    """Mirror assistant_main_loop wake detection -> core command -> handle_command."""
+    if ai.detect_wake_word(text):
+        core = ai.extract_core_command(text)
+    else:
+        core = text
+    ai.handle_command(core)
+    return core
+
+
+def test_active_window_close_phrases():
+    for phrase, expected_core in [
+        ("insane closed the window", "closed the window"),
+        ("insane close the current window", "close the current window"),
+    ]:
+        spoken.clear(); calls.clear()
+        core = route(phrase)
+        assert core == expected_core, (phrase, core)
+        assert calls.get("close_active_window") == 1, (phrase, calls)
+        assert calls.get("resolve_open") is None, calls
+        assert spoken == ["Closing the current window."], (phrase, spoken)
+
+    # Hinglish order variants are routed to active-window close as well.
+    for phrase in ["ye window band karo", "band karo window", "current window band kar do"]:
+        spoken.clear(); calls.clear()
+        route(phrase)
+        assert calls.get("close_active_window") == 1, (phrase, calls)
+        assert spoken == ["Closing the current window."], (phrase, spoken)
+
+
+def test_in_saying_close_instagram_window_routes_to_app_close():
+    spoken.clear(); calls.clear()
+    core = route("in saying, close instagram window")
+    assert core == "close instagram window", core
+    assert calls.get("close_active_window") is None, calls
+    assert spoken and spoken[-1] == "Closed Instagram.", spoken
+
+
+def test_can_you_open_instagram_for_me_strips_fillers():
+    spoken.clear(); calls.clear()
+    route("can you open instagram for me?")
+    assert calls.get("resolve_open") == [{"canonical": "instagram", "prefer": "auto"}], calls
+    assert spoken == ["Opening Instagram."], spoken
+
+
+def test_thank_you_very_much_is_thanks_not_greeting():
+    assert ai.is_greeting_command("thank you very much") is False
+    assert ai.is_thanks_command("thank you very much") is True
+    spoken.clear(); calls.clear()
+    route("thank you very much")
+    assert spoken in (["You're welcome!"], ["Anytime!"]), spoken
+
+
+def test_good_morning_is_still_greeting():
+    assert ai.is_greeting_command("good morning") is True
+    spoken.clear(); calls.clear()
+    route("good morning")
+    assert spoken and any(w in spoken[0].lower() for w in ("morning", "afternoon", "evening", "night")), spoken
+
+
+def test_shut_down_yourself_is_self_exit_not_greeting_or_os_shutdown():
+    assert ai.is_greeting_command("shut down yourself") is False
+    assert ai.is_self_shutdown_command("shut down yourself") is True
+    assert ai.is_self_shutdown_command("shutdown now") is False
+    assert ai.is_self_shutdown_command("shut down the system") is False
+    spoken.clear(); calls.clear()
+    core = route("insane, shut down yourself")
+    assert core == "shut down yourself", core
+    assert spoken == ["Shutting down Insane. See you soon."], spoken
+    assert calls.get("cleanup") == 1, calls
+    assert calls.get("exit_process") == 0, calls
+    assert calls.get("os_shutdown") is None, calls
+
+
+def test_hinglish_khud_ko_band_karo_is_self_exit():
+    spoken.clear(); calls.clear()
+    route("khud ko band karo")
+    assert spoken == ["Shutting down Insane. See you soon."], spoken
+    assert calls.get("exit_process") == 0, calls
+    assert calls.get("os_shutdown") is None, calls
+
+
+def test_translate_command_english_to_hindi():
+    spoken.clear(); calls.clear()
+    route("translate good morning to hindi")
+    assert calls.get("translate") == {"text": "good morning", "target": "hindi"}, calls
+    assert spoken == ["\u0938\u0941\u092a\u094d\u0930\u092d\u093e\u0924"], spoken
+
+
+def test_translate_reference_command_uses_previous_utterance():
+    req = ai.parse_translation_request("ise english mein bolo")
+    assert req and req["reference"] is True and req["target"] == "english", req
+    spoken.clear(); calls.clear()
+    ai._translation_reference_source = "mujhe kal market jana hai"
+    try:
+        route("ise english mein bolo")
+    finally:
+        ai._translation_reference_source = ""
+    assert calls.get("translate") == {"text": "mujhe kal market jana hai",
+                                      "target": "english"}, calls
+    assert spoken == ["I have to go to the market tomorrow."], spoken
+
+
+spoken = []
+calls = {}
+
+
+def _patch():
+    ai.speak = lambda text, mode="normal": spoken.append(text)
+    ai.beep_working = lambda *a, **k: None
+    ai._bridge_set_state = lambda *a, **k: None
+    ai.private_mode = False
+    ai._run_silent = lambda *a, **k: _Proc()
+
+    def fake_close_active_window(dry_run=False):
+        calls["close_active_window"] = calls.get("close_active_window", 0) + 1
+        return {"ok": True, "kind": "wm_close", "title": "Instagram",
+                "process": "chrome.exe", "class": "Chrome_WidgetWin_1"}
+
+    def fake_resolve(canonical, prefer="auto"):
+        calls.setdefault("resolve_open", []).append({"canonical": canonical, "prefer": prefer})
+        return {"spoken": f"Opening {canonical.title()}.", "tier": 1, "kind": "app",
+                "installed": True, "target": canonical}
+
+    def fake_translate(text, target="english"):
+        calls["translate"] = {"text": text, "target": target}
+        if target == "hindi":
+            return "\u0938\u0941\u092a\u094d\u0930\u092d\u093e\u0924"
+        return "I have to go to the market tomorrow."
+
+    ai.close_active_window = fake_close_active_window
+    ai.resolve_and_open_app = fake_resolve
+    ai.immediate_shutdown = lambda: calls.setdefault("os_shutdown", 1)
+    ai.immediate_restart = lambda: calls.setdefault("os_restart", 1)
+    ai._exit_process = lambda code=0: calls.__setitem__("exit_process", code)
+
+    def cleanup():
+        calls["cleanup"] = calls.get("cleanup", 0) + 1
+
+    ai._cleanup_for_exit = cleanup
+    ai._gemini_brain.translate = fake_translate
+
+
+def main() -> int:
+    _patch()
+    tests = [
+        test_active_window_close_phrases,
+        test_in_saying_close_instagram_window_routes_to_app_close,
+        test_can_you_open_instagram_for_me_strips_fillers,
+        test_thank_you_very_much_is_thanks_not_greeting,
+        test_good_morning_is_still_greeting,
+        test_shut_down_yourself_is_self_exit_not_greeting_or_os_shutdown,
+        test_hinglish_khud_ko_band_karo_is_self_exit,
+        test_translate_command_english_to_hindi,
+        test_translate_reference_command_uses_previous_utterance,
+    ]
+    for fn in tests:
+        fn()
+        print("PASS", fn.__name__)
+    print("COMMAND_ROUTING_PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
