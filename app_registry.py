@@ -142,6 +142,10 @@ APP_REGISTRY = {
     "minecraft":      {"exe": "", "window": "Minecraft"},
     "proton vpn":     {"exe": r'"C:\Program Files\Proton\VPN\ProtonVPN.Launcher.exe"', "window": "Proton VPN"},
     "coc":            {"exe": "", "window": "Clash of Clans"},
+    "battery health checker": {"exe": r"D:\INSANE-APPS\INSANE-BTY-CHECKER\desktop-app\dist\BatteryHealthChecker-Updated.exe",
+                               "process": "BatteryHealthChecker-Updated.exe", "window": "Battery Health Checker"},
+    "insane notes":   {"exe": r"D:\INSANE-APPS\INSANE-NOTES\INSANE-NOTES.exe",
+                       "process": "INSANE-NOTES.exe", "window": "INSANE-NOTES"},
 }
 
 PROTECTED = {"cmd.exe", "powershell.exe", "python.exe", "pythonw.exe", "py.exe", "code.exe"}
@@ -173,6 +177,8 @@ APP_ALIASES = {
     "settings": ["settings", "setting", "windows settings", "सेटिंग्स"],
     "file explorer": ["file explorer", "explorer", "files", "my files", "फाइल एक्सप्लोरर"],
     "terminal": ["terminal", "windows terminal", "wt", "टर्मिनल"],
+    "battery health checker": ["battery health checker", "battery checker", "bty checker"],
+    "insane notes": ["insane notes", "insane note"],
 }
 
 DISPLAY_NAMES = {
@@ -332,6 +338,24 @@ def parse_open_command(text: str) -> dict | None:
     if not text:
         return None
     raw = str(text).strip()
+    # Never treat negated ("don't open chrome") or meta ("matlab open kya hota hai")
+    # utterances as app-open commands.
+    low_raw = raw.lower()
+    if re.search(
+        r"(?:^|\b)(?:don'?t|dont|do\s+not|never|mat|nahi|nhi|not)\s+(?:\w+\s+){0,3}"
+        r"(?:open|launch|start|run|kholo|khol|kholdo|on|band|close)\b",
+        low_raw,
+    ) or re.search(
+        r"\b(?:matlab|meaning|what\s+does|kya\s+hota|kya\s+hai)\b.*\b(?:open|close|band|kholo|khol)\b",
+        low_raw,
+    ) or re.search(
+        r"\b(?:open|close|launch|band|kholo|khol)\b.{0,32}\b(?:kya\s+hota|kya\s+hai|matlab|meaning|means)\b",
+        low_raw,
+    ) or re.search(
+        r"\b(?:what|why|how|kya|kyun|kyu)\b.{0,32}\b(?:open|close|band|kholo|khol)\b.{0,24}\b(?:mean|meaning|matlab|hota|hoti|hua)\b",
+        low_raw,
+    ):
+        return None
     # Keep Devanagari word chars; strip punctuation and filler words globally.
     clean = _strip_filler_tokens(raw)
     if not clean:

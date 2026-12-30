@@ -236,8 +236,12 @@ def test_zero_nircmd_references_and_brightness_fallback() -> None:
     try:
         res = actions.change_brightness(10)
         assert res["ok"] is False and "not supported" in res["reason"].lower(), res
-        actions._get_wmi_brightness = lambda: 50
-        actions._set_wmi_brightness = lambda pct: pct == 60
+        level_state = [50]
+        actions._get_wmi_brightness = lambda: level_state[0]
+        actions._set_wmi_brightness = lambda pct: (
+            level_state.__setitem__(0, int(pct)),
+            pct == 60,
+        )[1]
         res2 = actions.change_brightness(10)
         assert res2["ok"] is True and res2["level"] == 60, res2
     finally:

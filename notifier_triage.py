@@ -711,3 +711,116 @@ def format_last_notification_reply(lang: str | None = None) -> str:
             else "Notification monitoring is not active right now."
         )
     return listener.format_last_notification(lang=lang)
+
+
+def _filetime_to_epoch(arrival_time: Any) -> float | None:
+    try:
+        ft = int(arrival_time or 0)
+        if ft <= 116444736000000000:
+            return None
+        return (ft - 116444736000000000) / 10_000_000.0
+    except Exception:
+        return None
+
+
+def scan_recent_wpn_notifications(
+    db_path: str | Path | None = None,
+    limit: int = 12,
+    recent_window_sec: float = 1800.0,
+    language: str | None = None,
+    now_epoch: float | None = None,
+) -> list[dict[str, Any]]:
+    """On-demand read-only scan of wpndatabase.db for recent toast notifications."""
+    target = Path(db_path) if db_path is not None else Path(os.getenv("WPN_DB_PATH") or DEFAULT_WPN_DB_PATH)
+    if not target or not target.is_file():
+        return []
+    now_ts = time.time() if now_epoch is None else float(now_epoch)
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _connect_readonly(target, timeout=0.5)
+        rows = conn.execute(
+            "SELECT n.Id, COALESCE(n.Type, ''), n.Payload, COALESCE(h.PrimaryId, ''), "
+            "COALESCE(n.ArrivalTime, 0) "
+            "FROM Notification n "
+            "LEFT JOIN NotificationHandler h ON n.HandlerId = h.RecordId "
+            "ORDER BY n.Id DESC LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+    except (sqlite3.Error, OSError):
+        return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    out: list[dict[str, Any]] = []
+    for nid_raw, ntype, payload, primary_id, arrival_raw in rows:
+        type_low = str(ntype or "").strip().lower()
+        if type_low and type_low != "toast":
+            continue
+        sender, body = parse_toast_payload(payload)
+        if not sender and not body:
+            continue
+        cls = classify_notification(str(primary_id or ""), sender, body, mute_instagram=False, language=language)
+        epoch = _filetime_to_epoch(arrival_raw)
+        is_recent = bool(epoch is not None and (now_ts - epoch) <= recent_window_sec)
+        out.append({
+            "id": int(nid_raw or 0),
+            "app_id": str(primary_id or ""),
+            "app_name": cls.get("app_name") or friendly_app_name(str(primary_id or "")),
+            "category": cls.get("category", "system"),
+            "sender": sender,
+            "body": body,
+            "summary": cls.get("summary", ""),
+            "arrival_epoch": epoch,
+            "is_recent": is_recent,
+        })
+    return out
+
+
+def collect_app_notifications(
+    listener: NotificationTriageListener | None = None,
+    db_path: str | Path | None = None,
+    include_muted_instagram: bool = False,
+    language: str | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Merge live ring buffer + on-demand DB scan into whatsapp / instagram / other buckets."""
+    active = listener if listener is not None else get_active_listener()
+    mute_ig = False if include_muted_instagram else _env_bool("TRIAGE_MUTE_INSTAGRAM", False)
+    if active is not None and not include_muted_instagram and active.mute_instagram is not None:
+        mute_ig = bool(active.mute_instagram)
+
+    combined: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+
+    if active is not None:
+        for item in reversed(active.recent_notifications()):
+            app_n = str(item.get("app_name") or "")
+            snd = str(item.get("sender") or "")
+            bdy = str(item.get("body") or "")
+            k = (app_n.lower(), snd.lower(), bdy.lower())
+            if k not in seen_keys:
+                seen_keys.add(k)
+                entry = dict(item)
+                entry["is_recent"] = True
+                combined.append(entry)
+
+    for item in scan_recent_wpn_notifications(db_path=db_path, limit=12, language=language):
+        k = (str(item["app_name"]).lower(), str(item["sender"]).lower(), str(item["body"]).lower())
+        if k not in seen_keys:
+            seen_keys.add(k)
+            combined.append(item)
+
+    buckets: dict[str, list[dict[str, Any]]] = {"whatsapp": [], "instagram": [], "other": []}
+    for item in combined:
+        cat = str(item.get("category") or "system").lower()
+        if cat == "whatsapp":
+            buckets["whatsapp"].append(item)
+        elif cat == "instagram":
+            if not mute_ig:
+                buckets["instagram"].append(item)
+        else:
+            buckets["other"].append(item)
+    return buckets

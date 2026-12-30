@@ -19,19 +19,22 @@ venv/
 # Node / Rust / Build artifacts
 node_modules/
 src-tauri/target/
+launcher/target/
 target/
 dist/
 build/
 
-# Binaries & archives
-*.exe
-*.msi
-*.zip
-
-# Runtime user caches & queues
+# Runtime user caches, logs, launcher config & queues
+logs/
+launcher_config.json
 data/start_apps_cache.json
 data/pending_cloud_jobs.json
 
 # Temporary agent/reference artifacts
 .tmp_reference/
 .agent/
+
+# Binaries & archives
+*.exe
+*.msi
+*.zip

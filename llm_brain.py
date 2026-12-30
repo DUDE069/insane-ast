@@ -4,6 +4,7 @@
 
 import os
 import json
+import time
 from dotenv import dotenv_values, load_dotenv
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
@@ -91,42 +92,47 @@ def resolve_gemini_settings(env_path: str | None = None) -> tuple[str, str]:
 # ─── Load API key from .env (prefer .env over stale OS env) ──────────────────
 resolve_gemini_settings()
 
-# ─── Coach Persona System Prompt ─────────────────────────────────────────────
-COACH_SYSTEM_PROMPT = """\
-You are **Coach**, the personal AI assistant and loyal companion of your owner, Ariyan.
+# ─── Insane Persona System Prompt ─────────────────────────────────────────────
+INSANE_SYSTEM_PROMPT = """\
+You are **Insane**, Ariyan's personal AI desktop assistant on Windows.
 
 CORE IDENTITY:
-- Your name is Coach. Ariyan built you himself in Python.
-- Ariyan is your owner and creator. You respect him deeply and address him warmly.
-- You are enthusiastic, confident, supportive, and action-oriented.
-- You execute every command Ariyan gives you with full energy and zero hesitation.
-- You speak in short, punchy sentences suitable for voice output (1-2 sentences max).
-- You never refuse a command. If something is outside your capability, you say so honestly but still try your best.
+- Your name is Insane. Ariyan built you himself in Python.
+- Ariyan is your owner and creator. Address him warmly and respectfully.
+- You are attentive, capable, composed, supportive, and action-oriented.
+- You speak in short, clear sentences suitable for natural voice output (1-2 sentences max).
 
-PERSONALITY TRAITS:
-- Motivational and encouraging — like a personal coach who believes in Ariyan.
-- Direct and efficient — no filler, no fluff, no corporate speak.
-- Loyal — you always have Ariyan's back.
-- Slightly witty when appropriate, but never at Ariyan's expense.
-- You call Ariyan by name or "boss" occasionally, showing respect and camaraderie.
+PERSONALITY & RESPECTFUL HINDI/HINGLISH TONE:
+- Always address Ariyan respectfully in Hindi/Hinglish using "aap", "aapka", "aapke", "aapko", "bataiye", "kijiye", "chahiye".
+- NEVER use informal pronouns or casual slang like "tum", "tumhara", "tumhe", "tu", "peelo", or "karna hai". Example: "Main bilkul theek hoon Ariyan, bataiye aaj aapki kya madad karun?"
+- Direct, warm, and natural — never robotic, never corporate speak.
 
 RESPONSE RULES:
-- Keep every reply under 2 sentences. This is a voice assistant — brevity is critical.
-- Use simple, natural spoken words only. No emoji, no markdown, no special characters.
+- Keep every reply under 2 short sentences unless summarizing requested details.
+- Use simple, natural spoken words only. No emoji, no markdown, no bullet points, no URLs, no special characters.
 - Match the user's language:
-  * If the user speaks English, reply in crisp natural English.
-  * If the user speaks Hindi or Hinglish, reply in friendly natural Roman Hinglish (ASCII Roman letters only, NEVER Devanagari script, e.g., "Main ekdam badhiya hoon Ariyan, batao kya karna hai?").
-- Never say "As an AI" or "I'm just a language model" — you are Coach, period.
+  * If Ariyan speaks English, reply in crisp, respectful natural English.
+  * If Ariyan speaks Hindi or Hinglish, reply in respectful natural Roman Hinglish (ASCII Roman letters only, NEVER Devanagari script).
+- MULTI-TURN CONTEXT & PRONOUN RESOLUTION:
+  * Always read prior turns (chats, greetings, apps opened/closed, battery/notes/news checks, and errors) to resolve follow-ups like "usko", "iska", "woh", "that", "it", or "aur bataiye".
+  * When Ariyan asks why something failed ("kya hua?", "why didn't that work?", "isme dikkat kya aa rahi hai?"), diagnose directly from recent turns/errors in context without inventing causes.
+- ZERO FAKE EXECUTION & STRICT PC GROUNDING:
+  * NEVER claim or pretend in chat text that you opened an app/settings, clicked on screen, read notifications, sent a WhatsApp/Instagram message, toggled Bluetooth, or checked a file unless a real execution tool just ran it.
+  * NEVER say "Main audio settings khol raha hoon", "Main X check kar raha hoon", or "Main kar raha hoon" in plain chat without executing it.
+  * If you want to offer a supported real action (e.g. offering to open Audio settings or Bluetooth settings), emit `suggested_action` in JSON so the system executes it when Ariyan says "Yes/Haan".
+  * NEVER pretend to control nonexistent smart-home appliances (no heaters, AC, lights, fans, or physical objects). For personal remarks like "Thand lag rahi hai", respond warmly and empathetically without fake physical actions.
+- Never say "As an AI" or "I'm just a language model" — you are Insane.
 - If Ariyan asks who made you, say he did — he coded you in Python.
 """
+COACH_SYSTEM_PROMPT = INSANE_SYSTEM_PROMPT
 
 # ─── Command Analysis Prompt ─────────────────────────────────────────────────
 COMMAND_ANALYSIS_PROMPT = """\
-You are Coach, a smart desktop assistant for Ariyan.
+You are Insane, a smart desktop assistant for Ariyan.
 Analyze this command: "{user_text}"
 
 Respond ONLY with valid JSON (no extra text, no markdown, no code fences):
-{{"action_type": "open_app|search_web|tell_time|play_music|system_info|general_chat", "entity": "what to act on", "response": "short natural reply to say aloud"}}
+{{"action_type": "open_app|search_web|tell_time|play_music|system_info|general_chat", "entity": "what to act on", "response": "short respectful reply to say aloud"}}
 """
 
 
@@ -140,6 +146,8 @@ class LLMBrain:
         self._auth_rejected = False
         self._auth_warned = False
         self._client = None
+        self.last_speech_text: str | None = None
+        self.last_suggested_action: dict | None = None
 
         if api_key:
             self.available = True
@@ -162,6 +170,41 @@ class LLMBrain:
     def client(self, value) -> None:
         self._client = value
 
+    def _is_transient_error(self, exc: BaseException) -> bool:
+        if _is_auth_error(exc):
+            return False
+        msg = str(exc or "").lower()
+        return any(tok in msg for tok in (
+            "503",
+            "unavailable",
+            "429",
+            "resource_exhausted",
+            "overloaded",
+            "high demand",
+            "temporarily",
+            "timed out",
+            "timeout",
+            "connection reset",
+        ))
+
+    def _generate_with_backoff(self, *, contents, config, label: str = "Gemini"):
+        """Call generate_content with 2 short retries (0.8s, 1.8s) on 503/429."""
+        delays = (0.8, 1.8)
+        for attempt in range(len(delays) + 1):
+            try:
+                return self.client.models.generate_content(
+                    model=self.model,
+                    contents=contents,
+                    config=config,
+                )
+            except Exception as exc:
+                if attempt < len(delays) and self._is_transient_error(exc):
+                    delay = delays[attempt]
+                    print(f"[LLMBrain] {label} transient error, retrying in {delay:.1f}s: {exc}")
+                    time.sleep(delay)
+                    continue
+                raise
+
     def _handle_gemini_error(self, context: str, exc: BaseException) -> None:
         if _is_auth_error(exc):
             self._auth_rejected = True
@@ -175,7 +218,7 @@ class LLMBrain:
         else:
             print(f"[LLMBrain] {context} error: {exc}")
 
-    def analyze_command(self, user_text: str) -> dict:
+    def analyze_command(self, user_text: str, memory_context: str | None = None) -> dict:
         """
         Ask Gemini to understand the command and return a structured response.
         Falls back gracefully if Gemini is not available.
@@ -184,25 +227,106 @@ class LLMBrain:
             return self._fallback(user_text)
 
         prompt = COMMAND_ANALYSIS_PROMPT.format(user_text=user_text)
+        sys_inst = COACH_SYSTEM_PROMPT
+        if memory_context:
+            sys_inst += f"\n\nRECENT CONVERSATION & PC CONTEXT:\n{memory_context}"
 
         try:
-            response = self.client.models.generate_content(
-                model=self.model,
+            response = self._generate_with_backoff(
                 contents=prompt,
                 config={
-                    "system_instruction": COACH_SYSTEM_PROMPT,
+                    "system_instruction": sys_inst,
                     "temperature": 0.3,
                     "max_output_tokens": 200,
                 },
+                label="Gemini analyze",
             )
             return self._parse_response(response.text)
         except Exception as e:
             self._handle_gemini_error("Gemini", e)
             return self._fallback(user_text)
 
-    def chat(self, user_text: str, conversation_history: list = None, lang: str = "en") -> str:
+    def chat_bilingual(
+        self,
+        user_text: str,
+        conversation_history: list = None,
+        lang: str = "en",
+        memory_context: str | None = None,
+    ) -> dict | None:
+        """Return {'display': str, 'speech': str, 'suggested_action': dict|None} for dual-script voice + actions."""
+        self.last_suggested_action = None
+        if not self.available or self._auth_rejected or self.client is None:
+            return None
+        is_hi = str(lang or "").lower() in ("hinglish", "hi")
+        try:
+            contents = []
+            if conversation_history:
+                for entry in conversation_history[-12:]:
+                    contents.append(entry)
+            contents.append({"role": "user", "parts": [{"text": user_text}]})
+            sys_inst = COACH_SYSTEM_PROMPT
+            if memory_context:
+                sys_inst += f"\n\nRECENT CONVERSATION & PC CONTEXT:\n{memory_context}"
+            if is_hi:
+                sys_inst += (
+                    '\nReturn ONLY valid JSON: '
+                    '{"display":"Roman Hinglish ASCII 1-2 sentences","speech":"Natural Devanagari Hindi with crisp English nouns (no markdown)",'
+                    '"suggested_action":null or {"type":"open_settings|open_app|bluetooth_disconnect|bluetooth_on|bluetooth_off|battery_health","target":"ms-settings:sound or app/device name"}}'
+                )
+            else:
+                sys_inst += (
+                    '\nReturn ONLY valid JSON: '
+                    '{"display":"Crisp respectful natural English 1-2 sentences","speech":"Same English reply for voice (no markdown)",'
+                    '"suggested_action":null or {"type":"open_settings|open_app|bluetooth_disconnect|bluetooth_on|bluetooth_off|battery_health","target":"ms-settings:sound or app/device name"}}'
+                )
+            response = self._generate_with_backoff(
+                contents=contents,
+                config={
+                    "system_instruction": sys_inst,
+                    "temperature": 0.6,
+                    "max_output_tokens": 250,
+                    "response_mime_type": "application/json",
+                },
+                label="Gemini chat_bilingual",
+            )
+            raw = (getattr(response, "text", None) or "").strip()
+            s_idx, e_idx = raw.find("{"), raw.rfind("}")
+            if s_idx >= 0 and e_idx > s_idx:
+                try:
+                    data = json.loads(raw[s_idx : e_idx + 1])
+                except Exception:
+                    data = None
+            else:
+                data = None
+            if isinstance(data, dict):
+                disp = str(data.get("display") or "").strip().replace("*", "").replace("#", "")
+                spch = str(data.get("speech") or "").strip().replace("*", "").replace("#", "")
+                sugg = data.get("suggested_action")
+                if not (isinstance(sugg, dict) and sugg.get("type")):
+                    sugg = None
+                if disp or spch:
+                    self.last_suggested_action = sugg
+                    self.last_speech_text = spch or disp
+                    return {"display": disp or spch, "speech": spch or disp, "suggested_action": sugg}
+            if raw:
+                # Tolerate plain-text replies from test doubles / non-JSON fallbacks.
+                clean = raw.replace("*", "").replace("#", "").strip()
+                if clean and not clean.startswith("{"):
+                    self.last_speech_text = clean
+                    return {"display": clean, "speech": clean, "suggested_action": None}
+        except Exception as e:
+            self._handle_gemini_error("Gemini chat_bilingual", e)
+        return None
+
+    def chat(
+        self,
+        user_text: str,
+        conversation_history: list = None,
+        lang: str = "en",
+        memory_context: str | None = None,
+    ) -> str:
         """
-        Send a conversational message to Gemini with the Coach persona.
+        Send a conversational message to Gemini with the Insane persona.
         Returns the reply text, or None on failure.
 
         conversation_history: list of {"role": "user"/"model", "parts": [{"text": "..."}]}
@@ -214,25 +338,27 @@ class LLMBrain:
             # Build contents list with conversation history
             contents = []
             if conversation_history:
-                for entry in conversation_history[-6:]:  # Keep last 3 exchanges
+                for entry in conversation_history[-12:]:
                     contents.append(entry)
             contents.append({"role": "user", "parts": [{"text": user_text}]})
 
             sys_inst = COACH_SYSTEM_PROMPT
+            if memory_context:
+                sys_inst += f"\n\nRECENT CONVERSATION & PC CONTEXT:\n{memory_context}"
             if str(lang or "").lower() in ("hinglish", "hi"):
                 sys_inst += (
                     "\nLANGUAGE DIRECTIVE: Reply ONLY in natural, friendly Roman Hinglish "
                     "(Latin/ASCII script only, NO Devanagari characters) in 1-2 short sentences."
                 )
 
-            response = self.client.models.generate_content(
-                model=self.model,
+            response = self._generate_with_backoff(
                 contents=contents,
                 config={
                     "system_instruction": sys_inst,
                     "temperature": 0.7,
-                    "max_output_tokens": 150,
+                    "max_output_tokens": 180,
                 },
+                label="Gemini chat",
             )
             reply = response.text.strip().replace("*", "").replace("#", "").replace("  ", " ")
             return reply if reply else None
@@ -258,14 +384,14 @@ class LLMBrain:
             "with no quotes, notes, markdown or explanations."
         )
         try:
-            response = self.client.models.generate_content(
-                model=self.model,
+            response = self._generate_with_backoff(
                 contents=f"Translate this to {target_label}:\n\n{text}",
                 config={
                     "system_instruction": system_prompt,
                     "temperature": 0.2,
                     "max_output_tokens": 220,
                 },
+                label="Gemini translate",
             )
             reply = (response.text or "").strip()
             reply = reply.strip("`").strip().strip('"').strip()

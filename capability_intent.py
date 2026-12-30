@@ -56,7 +56,7 @@ _HI_ROMAN_REPLY = (
     "Main desktop automation bhi kar sakta hoon — typing, clicking, windows resize aur coding workflows — "
     "safety checks aur risky actions se pehle confirmation ke saath. "
     "Main coding questions me help kar sakta hoon, scheduled ya cloud tasks bhej sakta hoon, aur voice sawalon ka jawab de sakta hoon. "
-    "Bas English, Hindi ya Hinglish me batao aapko kya karna hai."
+    "Bas English, Hindi ya Hinglish me bataiye aapko kya karna hai."
 )
 
 _HI_DEVA_REPLY = (

@@ -12,6 +12,8 @@ from typing import Any, Callable
 from . import kill_switch
 from .safety import describe, needs_review
 
+import trace_logger
+
 VALID_MODES = {"dry_run", "guide", "drive"}
 _SIMPLE_FAST_ACTIONS = {"click", "double_click", "right_click", "type", "type_text",
                         "press_key", "press_keys", "hotkey", "press", "scroll"}
@@ -39,7 +41,7 @@ Rules:
 - Prefer clicking visible search boxes, chats, tabs, buttons, or UIA controls rather than guessing.
 - Set requires_confirm=false for read-only navigation (opening/clicking a chat or tab, scrolling, typing a search query, reading messages/dates).
 - Set requires_confirm=true ONLY for irreversible/external actions (clicking Send/Submit/Post/Delete, pressing Enter to send a message, running shell commands).
-- When the requested information is visible (e.g., last message text/date, notifications, or task completed), return action="answer" (or "done") with a concise spoken answer in `speech` matching the requested reply language.
+- NO PREMATURE DONE RULE: If the goal involves checking messages, DMs, inbox, chats, notifications, or unread items (e.g. Instagram or WhatsApp), NEVER return action="done" or "answer" just because the home screen or app window opened! Click into Direct Messages / Inbox / Notifications first, inspect visible unread badges or recent sender names, and ONLY return action="answer" once you actually see the inbox contents (or honestly state login is required or 0 unread messages are shown).
 - Keep `speech` short (1-2 natural spoken sentences, no markdown/emojis).
 """
 
@@ -49,7 +51,9 @@ def route_step(step: dict[str, Any]) -> str:
     action = str(step.get("action") or step.get("tool") or "").strip().lower()
     has_point = ("x" in step and "y" in step) or ("bbox" in step and step.get("bbox"))
     if action in _SIMPLE_FAST_ACTIONS and has_point:
+        trace_logger.trace("ROUTE", f"desktop_step action={action} route=fast")
         return "fast"
+    trace_logger.trace("ROUTE", f"desktop_step action={action or '?'} route=smart")
     return "smart"
 
 
@@ -103,9 +107,35 @@ def _encode_jpeg_for_vision(img: Any, max_width: int = 1280) -> tuple[bytes, int
     return buf.getvalue(), scaled_w, scaled_h, screen_w, screen_h
 
 
+def open_instagram_direct_inbox(opener: Callable[[str], None] | None = None) -> bool:
+    """Open Instagram Direct Inbox directly instead of stopping on the Home feed."""
+    url = "https://www.instagram.com/direct/inbox/"
+    trace_logger.trace("ROUTE", "desktop_auto instagram_direct_inbox")
+    if opener is not None:
+        opener(url)
+        return True
+    try:
+        os.startfile(url)  # type: ignore[attr-defined]
+        return True
+    except Exception:
+        return False
+
+
 def _focus_or_launch_goal_app(goal: str) -> str | None:
-    """If goal names a known app, focus or launch it first via app_registry."""
+    """If goal names a known app, focus or launch it first via app_registry (Direct Inbox for Instagram DMs)."""
     low = str(goal or "").lower()
+    if ("instagram" in low or "insta" in low) and any(
+        w in low for w in ("message", "messages", "inbox", "dm", "dms", "chat", "chats", "unread")
+    ):
+        if open_instagram_direct_inbox():
+            time.sleep(1.8)
+            try:
+                import actions
+                actions.focus_app(["instagram", "direct"])
+            except Exception:
+                pass
+            return "instagram"
+
     try:
         import actions
         import app_registry as ar
@@ -138,8 +168,31 @@ def _focus_or_launch_goal_app(goal: str) -> str | None:
     return None
 
 
+def _is_transient_api_error(exc: BaseException) -> bool:
+    msg = str(exc or "").lower()
+    return any(
+        tok in msg
+        for tok in ("503", "unavailable", "429", "resource_exhausted", "overloaded", "rate limit", "timed out", "timeout")
+    )
+
+
+def sanitize_api_error_speech(exc: BaseException | str, lang: str = "en") -> str:
+    """Never speak raw JSON/dicts/503 error payloads through TTS."""
+    is_hi = str(lang or "").lower() in ("hinglish", "hi")
+    msg = str(exc or "").lower()
+    if any(tok in msg for tok in ("503", "unavailable", "429", "resource_exhausted", "overloaded", "rate limit")):
+        return (
+            "Abhi server busy hai, thodi der baad try karte hain."
+            if is_hi else "The server is busy right now, please try again in a moment."
+        )
+    return (
+        "Abhi screen check karne mein issue aa raha hai, thodi der baad try karte hain."
+        if is_hi else "I ran into a temporary issue checking the screen, please try again shortly."
+    )
+
+
 def _default_vision_plan(prompt_text: str, jpeg_bytes: bytes | None) -> dict[str, Any]:
-    """Call gemini-3.5-flash-lite with strict JSON output for the next UI step."""
+    """Call gemini-3.5-flash-lite with strict JSON output + 2 transient backoff retries."""
     import json
     import llm_brain
     from google import genai
@@ -158,16 +211,30 @@ def _default_vision_plan(prompt_text: str, jpeg_bytes: bytes | None) -> dict[str
         parts.append(types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"))
     parts.append(types.Part.from_text(text=prompt_text))
 
-    response = client.models.generate_content(
-        model=model_id,
-        contents=parts,
-        config={
-            "system_instruction": _VISION_SYSTEM_PROMPT,
-            "temperature": 0.1,
-            "max_output_tokens": 320,
-            "response_mime_type": "application/json",
-        },
-    )
+    response = None
+    last_exc: BaseException | None = None
+    for delay in (0.0, 0.8, 1.8):
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            response = client.models.generate_content(
+                model=model_id,
+                contents=parts,
+                config={
+                    "system_instruction": _VISION_SYSTEM_PROMPT,
+                    "temperature": 0.1,
+                    "max_output_tokens": 320,
+                    "response_mime_type": "application/json",
+                },
+            )
+            last_exc = None
+            break
+        except BaseException as exc:
+            last_exc = exc
+            if not _is_transient_api_error(exc):
+                raise
+    if last_exc is not None:
+        raise last_exc
     raw = (getattr(response, "text", None) or "").strip()
     start, end = raw.find("{"), raw.rfind("}")
     if start < 0 or end < start:
@@ -477,17 +544,30 @@ class DesktopEngine:
                 f"Foreground UIA controls: {json.dumps(ui_summary, ensure_ascii=False)}"
             )
 
-            try:
-                plan = planner(prompt_text, jpeg_bytes) or {}
-            except Exception as exc:
+            plan = None
+            last_plan_exc: BaseException | None = None
+            for delay in (0.0, 0.8, 1.8):
+                if delay > 0:
+                    time.sleep(delay)
+                try:
+                    plan = planner(prompt_text, jpeg_bytes) or {}
+                    last_plan_exc = None
+                    break
+                except Exception as exc:
+                    last_plan_exc = exc
+                    if not _is_transient_api_error(exc):
+                        break
+            if last_plan_exc is not None or plan is None:
+                try:
+                    print(f"[DesktopEngine] Vision planner error: {last_plan_exc}")
+                except Exception:
+                    pass
                 return {
                     "ok": False,
                     "action": "fail",
                     "aborted": False,
-                    "speech": (
-                        f"Screen plan samajhne mein error aaya: {exc}"
-                        if is_hi else f"Vision planner failed: {exc}"
-                    ),
+                    "speech": sanitize_api_error_speech(last_plan_exc or "", lang=lang),
+                    "reason": str(last_plan_exc or ""),
                     "steps": history,
                 }
 
@@ -603,18 +683,88 @@ def run_vision_task(
     ui_reader_fn: Callable[[], list[dict[str, Any]]] | None = None,
     app_launch: bool = True,
 ) -> dict[str, Any]:
+    trace_logger.trace("EXEC_START", f"desktop_vision goal={str(goal or '')[:60]!r} mode={mode}")
     engine = DesktopEngine(
         mode=mode,
         confirm_callback=confirm_callback,
         status_callback=status_callback,
         require_confirmation=True,
     )
-    return engine.run_vision_task(
-        goal=goal,
-        lang=lang,
-        max_steps=max_steps,
-        plan_fn=plan_fn,
-        screen_capture_fn=screen_capture_fn,
-        ui_reader_fn=ui_reader_fn,
-        app_launch=app_launch,
-    )
+    try:
+        res = engine.run_vision_task(
+            goal=goal,
+            lang=lang,
+            max_steps=max_steps,
+            plan_fn=plan_fn,
+            screen_capture_fn=screen_capture_fn,
+            ui_reader_fn=ui_reader_fn,
+            app_launch=app_launch,
+        )
+        trace_logger.trace(
+            "EXEC_END",
+            f"desktop_vision ok={bool(isinstance(res, dict) and res.get('ok'))} "
+            f"action={res.get('action') if isinstance(res, dict) else '?'}",
+        )
+        return res
+    except Exception:
+        trace_logger.trace("EXEC_END", "desktop_vision ok=False exception")
+        raise
+
+
+def execute_whatsapp_send(
+    recipient: str,
+    message_text: str,
+    *,
+    lang: str = "hinglish",
+    driver: Callable[[str, str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Focus/launch WhatsApp, search recipient chat, type exact message_text, and send."""
+    rec = str(recipient or "").strip()
+    body = str(message_text or "").strip()
+    is_hi = str(lang or "").lower() in ("hi", "hinglish")
+    if not rec or not body:
+        return {"ok": False, "reason": "missing_recipient_or_body"}
+    if kill_switch.is_aborted():
+        return {"ok": False, "aborted": True, "reason": "kill_switch"}
+
+    if driver is not None:
+        return driver(rec, body)
+
+    try:
+        focused = _focus_or_launch_goal_app("whatsapp")
+        if not focused:
+            return {"ok": False, "reason": "whatsapp_not_found"}
+        time.sleep(1.0)
+        if kill_switch.is_aborted():
+            return {"ok": False, "aborted": True, "reason": "kill_switch"}
+
+        import pyautogui
+        # Open search inside WhatsApp Desktop, search recipient, enter chat, type message, send.
+        pyautogui.hotkey("ctrl", "f")
+        time.sleep(0.3)
+        pyautogui.hotkey("ctrl", "a")
+        time.sleep(0.1)
+        _paste_unicode_text(rec)
+        time.sleep(0.8)
+        pyautogui.press("down")
+        time.sleep(0.15)
+        pyautogui.press("enter")
+        time.sleep(0.45)
+
+        if kill_switch.is_aborted():
+            return {"ok": False, "aborted": True, "reason": "kill_switch"}
+
+        _paste_unicode_text(body)
+        time.sleep(0.2)
+        pyautogui.press("enter")
+        return {
+            "ok": True,
+            "recipient": rec,
+            "body": body,
+            "speech": (
+                f"Ji Ariyan, {rec} ko WhatsApp message send kar diya hai."
+                if is_hi else f"Sent the WhatsApp message to {rec}."
+            ),
+        }
+    except Exception as exc:
+        return {"ok": False, "reason": str(exc)}

@@ -33,6 +33,14 @@ forbidden = (
     "cloud_dispatcher",
     "notifier_triage",
     "comtypes",
+    "web_intel",
+    "ecosystem_sync",
+    "edge_tts",
+    "audio_guard",
+    "system_admin",
+    "system_controls",
+    "file_explorer_agent",
+    "watcher_workflows",
 )
 loaded = [m for m in forbidden if m in sys.modules]
 try:
@@ -43,6 +51,9 @@ except Exception:
 # Confirm lazy launcher owns the registry + resolver.
 assert hasattr(ai_assistant, "resolve_and_open_app")
 assert hasattr(ai_assistant, "parse_open_command")
+# Stdlib-only trace logger must be wired at startup without pulling feature modules.
+assert "trace_logger" in sys.modules
+assert hasattr(ai_assistant, "trace_logger")
 print("RESULT_JSON=" + json.dumps({
     "startup_seconds": round(elapsed, 3),
     "rss_mb": round(rss, 1),
@@ -67,8 +78,8 @@ def main() -> int:
     assert line, proc.stdout
     data = json.loads(line[-1].split("=", 1)[1])
     assert data["forbidden_loaded"] == [], data
-    assert data["rss_mb"] > 0, data
-    assert data["startup_seconds"] < 30.0, data
+    assert 0 < data["rss_mb"] <= 60.0, data
+    assert data["startup_seconds"] <= 1.2, data
     print(f"STARTUP_SMOKE_PASS: startup={data['startup_seconds']}s "
           f"RSS={data['rss_mb']} MB forbidden_loaded={data['forbidden_loaded']}")
     return 0

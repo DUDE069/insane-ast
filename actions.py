@@ -403,13 +403,27 @@ try {{
     return None
 
 
-def toggle_active_media(action: str = "playpause") -> dict:
+def _youtube_browser_shortcut(action: str, active_title: str) -> bool:
+    """Send YouTube playlist/autoplay next (Shift+N) or previous (Shift+P) if YouTube browser tab is focused."""
+    if action not in ("next", "previous"):
+        return False
+    low = (active_title or "").lower()
+    if "youtube" not in low:
+        return False
+    if not any(b in low for b in ("chrome", "brave", "edge", "firefox", "youtube")):
+        return False
+    key = "n" if action == "next" else "p"
+    try:
+        import pyautogui
+        pyautogui.hotkey("shift", key)
+        return True
+    except Exception:
+        return False
+
+
+def toggle_active_media(action: str = "playpause", prefer_video: bool = False) -> dict:
     """Toggle/control active system or browser media BEFORE opening any YouTube preset."""
     act = str(action or "playpause").strip().lower()
-    gsmtc = _gsmtc_control(act)
-    if gsmtc and gsmtc.get("ok"):
-        return gsmtc
-
     try:
         active = gw.getActiveWindow()
         active_title = (getattr(active, "title", "") or "").lower()
@@ -418,6 +432,25 @@ def toggle_active_media(action: str = "playpause") -> dict:
         active = None
         active_title = ""
         all_titles = []
+
+    is_youtube_focused = "youtube" in active_title and any(
+        b in active_title for b in ("chrome", "brave", "edge", "firefox", "youtube")
+    )
+
+    if act in ("next", "previous") and prefer_video and is_youtube_focused:
+        if _youtube_browser_shortcut(act, active_title):
+            return {"ok": True, "method": "youtube_shortcut", "app": active_title[:48]}
+
+    gsmtc = _gsmtc_control(act)
+    if gsmtc and gsmtc.get("ok"):
+        return gsmtc
+
+    if act in ("next", "previous"):
+        if send_media_key(act):
+            return {"ok": True, "method": "media_key", "app": active_title[:48]}
+        if is_youtube_focused and _youtube_browser_shortcut(act, active_title):
+            return {"ok": True, "method": "youtube_shortcut", "app": active_title[:48]}
+        return {"ok": False, "method": "none", "app": ""}
 
     has_media_win = any(any(h in t.lower() for h in _MEDIA_WINDOW_HINTS) for t in all_titles)
     if not has_media_win:
@@ -568,6 +601,58 @@ def change_volume(percent_step=10):
     return True
 
 
+_BT_HFP_MIC_HINTS = (
+    "hands-free",
+    "handsfree",
+    "ag audio",
+    "bthhfenum",
+    "hfp",
+    "headset (",
+    "bluetooth",
+)
+
+
+def is_bluetooth_hfp_device_name(name: str) -> bool:
+    """True when an audio device name looks like a Bluetooth Hands-Free (HFP) endpoint."""
+    low = str(name or "").strip().lower()
+    if not low:
+        return False
+    return any(h in low for h in _BT_HFP_MIC_HINTS)
+
+
+def get_audio_ducking_preference() -> int | None:
+    """Read Windows HKCU\\Software\\Microsoft\\Multimedia\\Audio\\UserDuckingPreference."""
+    if os.name != "nt":
+        return None
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Multimedia\Audio") as k:
+            val, _ = winreg.QueryValueEx(k, "UserDuckingPreference")
+            return int(val)
+    except Exception:
+        return None
+
+
+def ensure_no_audio_ducking() -> bool:
+    """Set Windows Communications ducking to 3 ('Do nothing') so mic use never lowers speaker volume/bass."""
+    if os.name != "nt":
+        return False
+    try:
+        import winreg
+        key_path = r"Software\Microsoft\Multimedia\Audio"
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ | winreg.KEY_WRITE) as k:
+            try:
+                cur, _ = winreg.QueryValueEx(k, "UserDuckingPreference")
+                if int(cur) == 3:
+                    return True
+            except FileNotFoundError:
+                pass
+            winreg.SetValueEx(k, "UserDuckingPreference", 0, winreg.REG_DWORD, 3)
+            return True
+    except Exception:
+        return False
+
+
 # ========== BRIGHTNESS (Windows WMI) ==========
 
 def _get_wmi_brightness() -> int | None:
@@ -575,7 +660,7 @@ def _get_wmi_brightness() -> int | None:
         return None
     try:
         r = _run_ps_hidden(
-            "$b = Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightness -ErrorAction Stop | "
+            "$b = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction Stop | "
             "Select-Object -First 1 -ExpandProperty CurrentBrightness; if ($null -ne $b) { Write-Output $b }"
         )
         out = (r.stdout or "").strip()
@@ -592,8 +677,9 @@ def _set_wmi_brightness(percent: int) -> bool:
     clamped = max(0, min(100, int(percent)))
     try:
         r = _run_ps_hidden(
-            f"$m = Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightnessMethods -ErrorAction Stop | "
-            f"Select-Object -First 1; if ($null -eq $m) {{ exit 1 }}; $m.WmiSetBrightness(1, {clamped})"
+            f"$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction Stop | "
+            f"Select-Object -First 1; if ($null -eq $m) {{ exit 1 }}; "
+            f"Invoke-CimMethod -InputObject $m -MethodName WmiSetBrightness -Arguments @{{Timeout=1; Brightness={clamped}}} | Out-Null"
         )
         return r.returncode == 0
     except Exception:
@@ -601,13 +687,25 @@ def _set_wmi_brightness(percent: int) -> bool:
 
 
 def set_brightness_level(percent: int) -> dict:
-    """Set screen brightness (0-100) via Windows WMI with unsupported-display handling."""
+    """Set screen brightness (0-100) via Windows WMI with readback verification."""
     clamped = max(0, min(100, int(percent)))
     if _set_wmi_brightness(clamped):
-        return {"ok": True, "level": clamped, "reason": ""}
+        time.sleep(0.12)
+        actual = _get_wmi_brightness()
+        if actual is not None and abs(actual - clamped) <= 2:
+            return {"ok": True, "level": actual, "verified": True, "reason": ""}
+        if actual is None:
+            return {"ok": True, "level": clamped, "verified": False, "reason": ""}
+        return {
+            "ok": False,
+            "level": actual,
+            "verified": False,
+            "reason": f"Brightness remained at {actual} percent; Windows did not apply {clamped} percent.",
+        }
     return {
         "ok": False,
         "level": None,
+        "verified": False,
         "reason": "Brightness control is not supported on this display.",
     }
 

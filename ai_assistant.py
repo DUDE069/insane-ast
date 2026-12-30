@@ -3,6 +3,8 @@ import re
 import sys as _sys
 import atexit
 
+import trace_logger
+
 if __name__ == "__main__":
     _sys.modules.setdefault("ai_assistant", _sys.modules["__main__"])
 
@@ -44,13 +46,59 @@ from llm_brain import LLMBrain, mask_api_key
 from capability_intent import get_capability_reply, is_capability_question
 import stt_engine
 from app_registry import clean_app_target
+from conversation_memory import get_conversation_memory
 
 _last_spoken_text = ""
 _last_stt_result: dict = {}
+_trace_capture_turn = False
 _translation_reference_source = ""
 _current_lang = "en"
 _startup_initialized = False
 _user_speaking = False
+_memory = get_conversation_memory()
+_recent_turns: list[dict[str, str]] = []
+
+
+def _sync_recent_turns() -> None:
+    global _recent_turns
+    _recent_turns = _memory.as_recent_turns(limit=12)
+
+
+def clear_conversation_memory() -> None:
+    global _conversation_history, _recent_turns
+    _memory.clear()
+    _conversation_history = []
+    _recent_turns = []
+
+
+def _record_turn(
+    user_text: str = "",
+    assistant_text: str = "",
+    *,
+    user_en: str = "",
+    lang: str | None = None,
+    route: str | None = None,
+    meta: dict | None = None,
+) -> None:
+    u = str(user_text or "").strip()
+    a = str(assistant_text or "").strip()
+    if not u and not a and not route and not meta:
+        return
+    eff_lang = lang or _current_lang or "en"
+    if u:
+        _memory.begin_turn(
+            user_raw=u,
+            user_en=user_en or u,
+            lang=eff_lang,
+            route=route or "unknown",
+            meta=meta,
+        )
+    else:
+        if a:
+            _memory.record_turn(assistant_reply=a, route=route or "", meta=meta, lang=eff_lang)
+        elif route or meta:
+            _memory.update_current_turn(route=route, meta=meta)
+    _sync_recent_turns()
 
 
 def is_hinglish_mode(lang: str | None = None) -> bool:
@@ -123,11 +171,59 @@ VOL_ANSWER       = 65
 VOL_WARNING      = 80
 
 
+def _pick_non_hfp_mic_index() -> int | None:
+    """If default input is a Bluetooth Hands-Free mic, prefer a built-in local mic.
+
+    Opening a Bluetooth HFP mic drops Bluetooth speakers/earbuds from A2DP
+    stereo (full bass) to mono 8/16 kHz HFP call mode.
+    """
+    if not _env_bool("AVOID_BLUETOOTH_HFP_MIC", True):
+        return None
+    try:
+        devices = sd.query_devices()
+        default_dev = getattr(getattr(sd, "default", None), "device", None)
+    except Exception:
+        return None
+    if not isinstance(default_dev, (list, tuple)) or not default_dev:
+        return None
+    def_in = default_dev[0]
+    if not isinstance(def_in, int) or not (0 <= def_in < len(devices)):
+        return None
+    def_name = str(devices[def_in].get("name") or "")
+    if not actions.is_bluetooth_hfp_device_name(def_name):
+        return None
+
+    # Prefer local built-in mic (Realtek / Microphone Array) on same hostapi first
+    def_api = devices[def_in].get("hostapi")
+    candidates: list[tuple[int, int]] = []
+    for idx, dev in enumerate(devices):
+        if int(dev.get("max_input_channels", 0)) <= 0:
+            continue
+        name = str(dev.get("name") or "")
+        low = name.lower()
+        if actions.is_bluetooth_hfp_device_name(name):
+            continue
+        if "sound mapper" in low or "primary sound capture" in low or "stereo mix" in low or "pc speaker" in low:
+            continue
+        score = 0
+        if dev.get("hostapi") == def_api:
+            score += 4
+        if any(k in low for k in ("realtek", "microphone", "mic", "array")):
+            score += 3
+        candidates.append((score, idx))
+    if candidates:
+        candidates.sort(key=lambda item: (-item[0], item[1]))
+        chosen = candidates[0][1]
+        log("INFO", f"Bluetooth HFP mic '{def_name}' avoided -> using local mic [{chosen}] '{devices[chosen].get('name')}' to preserve speaker bass/stereo")
+        return chosen
+    return None
+
+
 def get_mic_device_index() -> int | None:
-    """Resolve MIC_DEVICE_INDEX from env (default None -> system default input)."""
+    """Resolve MIC_DEVICE_INDEX from env (default None -> system default input, avoiding BT HFP)."""
     raw = os.getenv("MIC_DEVICE_INDEX", "").strip().strip('"').strip("'")
     if not raw or raw.lower() in ("none", "default", "auto", "-1"):
-        return None
+        return _pick_non_hfp_mic_index()
     try:
         idx = int(raw)
     except ValueError:
@@ -229,10 +325,85 @@ def _consume_kill_switch_abort(source: str = "") -> bool:
     return True
 
 
+_live_line_lock = threading.Lock()
+_live_line_active = False
+_live_line_width = 0
+_live_turn_lock = threading.Lock()
+_listen_turn_id = 0
+_last_live_preview_by_turn: dict[int, str] = {}
+_last_listen_discarded_by_echo = False
+_last_capture_meta: dict[str, object] = {"turn_id": 0, "discarded_echo": False}
+
+
+def _next_listen_turn_id() -> int:
+    global _listen_turn_id
+    with _live_turn_lock:
+        _listen_turn_id += 1
+        tid = _listen_turn_id
+        for old_tid in list(_last_live_preview_by_turn.keys()):
+            if tid - old_tid > 6:
+                _last_live_preview_by_turn.pop(old_tid, None)
+        return tid
+
+
+def _invalidate_listen_turn_id(turn_id: int) -> None:
+    global _listen_turn_id
+    with _live_turn_lock:
+        _listen_turn_id = max(_listen_turn_id, turn_id) + 1
+
+
+def _is_listen_turn_current(turn_id: int) -> bool:
+    with _live_turn_lock:
+        return turn_id == _listen_turn_id
+
+
+def render_live_transcript(text: str, stream=None, turn_id: int | None = None) -> None:
+    """Update a single terminal line in-place with \\r + padding spaces, dropping stale turns."""
+    global _live_line_active, _live_line_width
+    clean = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not clean:
+        return
+    with _live_turn_lock:
+        if turn_id is not None and turn_id != _listen_turn_id:
+            return
+        active_tid = turn_id if turn_id is not None else _listen_turn_id
+        _last_live_preview_by_turn[active_tid] = clean
+    if len(clean) > 84:
+        clean = clean[:81].rstrip() + "..."
+    label = f"[LIVE] {clean}"
+    out = stream if stream is not None else _sys.stdout
+    with _live_line_lock:
+        pad = max(0, _live_line_width - len(label))
+        _live_line_width = len(label)
+        _live_line_active = True
+        try:
+            out.write("\r" + label + (" " * pad))
+            out.flush()
+        except Exception:
+            pass
+
+
+def terminate_live_transcript(stream=None) -> None:
+    """Terminate any active [LIVE] line cleanly so subsequent log lines don't garble."""
+    global _live_line_active, _live_line_width
+    out = stream if stream is not None else _sys.stdout
+    with _live_line_lock:
+        if _live_line_active:
+            _live_line_active = False
+            _live_line_width = 0
+            try:
+                out.write("\n")
+                out.flush()
+            except Exception:
+                pass
+
+
 def log(tag: str, msg: str):
     line = f"[{datetime.now().strftime('%H:%M:%S')}] {tag.ljust(8)} {msg}"
+    terminate_live_transcript()
     try:
-        print(line, flush=True)
+        with _live_line_lock:
+            print(line, flush=True)
     except Exception:
         pass
     try:
@@ -266,68 +437,8 @@ def set_system_volume_raw(percent: int):
     if not actions.set_system_volume_percent(clamped):
         log("WARN", "CoreAudio volume adjustment failed")
 
-# ========= TTS (single-thread worker queue, per-utterance SAPI engine) =========
-_tts_queue = _queue.Queue()
-_tts_worker_thread = None
-_tts_worker_lock = threading.Lock()
+# ========= TTS (two-tier: edge-tts neural primary + SAPI5 worker fallback in tts_engine.py) =========
 _tts_call_lock = threading.Lock()
-
-
-def _speak_with_sapi(text: str):
-    """Runs ONLY inside the dedicated TTS worker thread.
-
-    On Windows SAPI5 a reused pyttsx3 engine can hang/silence from utterance #2.
-    We intentionally create and cleanly tear down a fresh engine per utterance.
-    """
-    import pyttsx3
-    engine = None
-    try:
-        engine = pyttsx3.init()
-        voices = engine.getProperty("voices") or []
-        if voices:
-            chosen = voices[2] if len(voices) > 2 else voices[0]
-            try:
-                engine.setProperty("voice", chosen.id)
-            except Exception:
-                pass
-        engine.setProperty("rate", 170)
-        engine.setProperty("volume", 1.0)
-        engine.say(text)
-        engine.runAndWait()
-    finally:
-        if engine is not None:
-            try:
-                engine.stop()
-            except Exception:
-                pass
-            del engine
-
-
-def _tts_worker_loop():
-    while True:
-        item = _tts_queue.get()
-        try:
-            if item is None:
-                return
-            text, done = item
-            try:
-                _speak_with_sapi(text)
-            except Exception as e:
-                log("ERROR", f"TTS: {e}")
-                set_error_state(f"TTS: {e}")
-            finally:
-                done.set()
-        finally:
-            _tts_queue.task_done()
-
-
-def _ensure_tts_worker():
-    global _tts_worker_thread
-    with _tts_worker_lock:
-        if _tts_worker_thread is None or not _tts_worker_thread.is_alive():
-            _tts_worker_thread = threading.Thread(
-                target=_tts_worker_loop, name="insane-tts", daemon=True)
-            _tts_worker_thread.start()
 
 
 def _speaking_cadence_loop(stop_event: threading.Event, text: str):
@@ -347,7 +458,7 @@ def _speaking_cadence_loop(stop_event: threading.Event, text: str):
 
 
 def _split_tts_chunks(text: str, max_chars: int = 160) -> list[str]:
-    """Split long replies into sentence-sized chunks so SAPI5 never times out."""
+    """Split long replies into sentence-sized chunks so TTS never times out."""
     clean = re.sub(r"\s+", " ", str(text or "").replace("...", " ")).strip()
     if not clean:
         return []
@@ -386,32 +497,33 @@ def _split_tts_chunks(text: str, max_chars: int = 160) -> list[str]:
     return chunks or [clean]
 
 
-def speak(text: str, mode: str = "normal"):
+def speak(text: str, mode: str = "normal", tts_text: str | None = None):
     """
-    Speaks text through a dedicated single-thread queue in sentence chunks.
-    Holds the half-duplex echo lock for all chunks (+650ms cooldown after
-    end_tts) so the microphone never hears or replies to its own voice.
+    Speaks text through tts_engine (Tier 1 edge-tts neural voice with automatic
+    Tier 2 SAPI5 worker fallback). Synchronizes [SPEAK] console output & Notch
+    'speaking' state cleanly to Chunk 0 playback start.
     """
     global _last_spoken_text
     prefix = ""
     if mode == "warning": prefix = "WARNING "
     elif mode == "answer": prefix = "ANSWER "
     elif mode == "normal": prefix = "SPEAK "
-    try:
-        print(f"[{datetime.now().strftime('%H:%M:%S')}] {prefix}[SPEAK] {text}", flush=True)
-    except Exception:
-        pass
+    terminate_live_transcript()
 
     if not text or not text.strip():
         return
     text = text.strip().replace("...", " ").replace("  ", " ")
     _last_spoken_text = text
-    chunks = _split_tts_chunks(text)
+    try:
+        trace_logger.trace("SPEAK", f"mode={mode} len={len(text)} text={text[:70]}")
+    except Exception:
+        pass
+    _record_turn(assistant_text=text)
 
     stt_engine.begin_tts()
     try:
         with _tts_call_lock:
-            boost = {"answer": VOL_ANSWER, "warning": VOL_WARNING}.get(mode)
+            boost = {"answer": VOL_ANSWER, "warning": VOL_WARNING}.get(mode) if _env_bool("TTS_BOOST_VOLUME", False) else None
             original_vol = None
             if boost:
                 try:
@@ -425,20 +537,43 @@ def speak(text: str, mode: str = "normal"):
             cadence_thread = threading.Thread(target=_speaking_cadence_loop,
                                               args=(stop_cadence, text),
                                               name="insane-tts-cadence", daemon=True)
-            _bridge_set_state("speaking", speaker="assistant", audio_level=0.35)
-            cadence_thread.start()
+            started_ui = {"done": False}
+            ui_lock = threading.Lock()
+
+            def _on_playback_start() -> None:
+                with ui_lock:
+                    if started_ui["done"]:
+                        return
+                    started_ui["done"] = True
+                try:
+                    with _live_line_lock:
+                        print(f"[{datetime.now().strftime('%H:%M:%S')}] {prefix}[SPEAK] {text}", flush=True)
+                except Exception:
+                    pass
+                _bridge_set_state("speaking", speaker="assistant", audio_level=0.35)
+                if not cadence_thread.is_alive():
+                    cadence_thread.start()
+
+            _bridge_set_state("thinking", speaker="none", audio_level=0.0, status_text="")
             try:
-                _ensure_tts_worker()
-                for chunk in chunks:
-                    done = threading.Event()
-                    _tts_queue.put((chunk, done))
-                    chunk_timeout = max(12.0, min(25.0, len(chunk) * 0.18 + 6.0))
-                    if not done.wait(timeout=chunk_timeout):
-                        log("WARN", f"TTS worker timed out on chunk ({len(chunk)} chars)")
+                import tts_engine
+                try:
+                    tts_engine.speak_chunks(
+                        text,
+                        lang=_current_lang,
+                        log_fn=log,
+                        tts_text=tts_text,
+                        on_playback_start=_on_playback_start,
+                    )
+                except TypeError:
+                    _on_playback_start()
+                    tts_engine.speak_chunks(text, lang=_current_lang, log_fn=log, tts_text=tts_text)
+                _on_playback_start()
             finally:
                 stop_cadence.set()
                 try:
-                    cadence_thread.join(timeout=0.2)
+                    if cadence_thread.is_alive():
+                        cadence_thread.join(timeout=0.2)
                 except Exception:
                     pass
                 _bridge_set_state("idle", speaker="none", audio_level=0.0)
@@ -569,12 +704,15 @@ def _exit_process(code: int = 0):
 
 def shutdown_self(message: str | None = None,
                   exit_after: bool = True):
-    """Self-exit intent: speaks goodbye, closes Notch bridge, exits assistant only."""
+    """Self-exit intent: clears stale preview, speaks goodbye, exits assistant only."""
+    _invalidate_listen_turn_id(_listen_turn_id)
+    _last_live_preview_by_turn.clear()
+    terminate_live_transcript()
     log("SYSTEM", "Self-shutdown requested (assistant only)")
     if message is None:
         message = (
-            "Insane band kar raha hoon, phir milte hain."
-            if is_hinglish_mode() else "Shutting down Insane. See you soon."
+            "Ji Ariyan, Insane band kar raha hoon, phir milte hain."
+            if is_hinglish_mode() else "Shutting down Insane. See you soon Ariyan."
         )
     try:
         speak(message)
@@ -780,7 +918,7 @@ def ask_and_wait(question: str, timeout: int = 10) -> str:
 def handle_gemini_question_response(reply_text: str):
     """
     Called by the main loop when the assistant got a reply from the user
-    to a question the Coach AI asked (e.g. "What do you mean?").
+    to a question Insane asked (e.g. "What do you mean?").
     Sends the reply back to Gemini with the original context attached.
     """
     ctx = _last_ai_question.get("question", "")
@@ -799,28 +937,32 @@ def handle_gemini_question_response(reply_text: str):
         speak("Sorry, I could not process that.", mode="warning")
         _last_ai_question.clear()
 
-_last_ai_question: dict = {}   # {"question": "..."} when Coach AI asked something
+_last_ai_question: dict = {}   # {"question": "..."} when Insane asked something
 
 # ========= APP REGISTRY (single source of truth: app_registry.py) =========
 from app_registry import (APP_REGISTRY, PROTECTED, canonicalize_app_name,
                           parse_open_command, resolve_and_open_app)
 
 # ========= SMART APP OPEN/CLOSE =========
-def smart_open_app(name: str, prefer: str = "auto"):
+def smart_open_app(name: str, prefer: str = "auto", speak_unresolved: bool = True) -> bool:
     canonical = canonicalize_app_name(name)
     raw_check = f"{name} {canonical}".lower()
     if private_mode:
         for blocked_name in PRIVATE_MODE_BLOCKED:
             if blocked_name in raw_check:
+                _memory.update_current_turn(route="error", meta={"error": f"{blocked_name} blocked in private mode", "failed_cmd": f"open {name}"})
+                _sync_recent_turns()
                 say_localized(
                     f"Sorry, {blocked_name.title()} is blocked in private mode.",
                     f"Sorry, private mode mein {blocked_name.title()} blocked hai.",
                     mode="warning",
                 )
-                return
+                return True
     beep_working(2)
     log("ACTION", f"Opening '{name}' -> '{canonical}' (prefer={prefer})")
     result = resolve_and_open_app(canonical, prefer=("web" if prefer == "web" else "auto"))
+    if not result.get("installed") and result.get("kind") == "unresolved" and not speak_unresolved:
+        return False
     display = result.get("display_name") or name.title()
     if is_hinglish_mode():
         if result.get("installed"):
@@ -831,9 +973,15 @@ def smart_open_app(name: str, prefer: str = "auto"):
             spoken = f"{display} installed nahi mila."
     else:
         spoken = result.get("spoken") or f"Could not open {name}."
+    if result.get("installed") or result.get("kind") == "website":
+        _memory.update_current_turn(route=f"open_app:{canonical}", meta={"app": canonical})
+    else:
+        _memory.update_current_turn(route="error", meta={"error": spoken, "failed_cmd": f"open {name}"})
+    _sync_recent_turns()
     log("ACTION", f"Launcher tier={result.get('tier')} kind={result.get('kind')} "
                   f"installed={result.get('installed')} target={result.get('target')}")
     speak(spoken)
+    return True
 
 def _open_url(url: str, browser: str = "chrome"):
     if browser == "brave":   path = BRAVE_PATH
@@ -852,15 +1000,33 @@ def _handle_close_active_window():
     log("ACTION", f"Active window close -> ok={res.get('ok')} kind={kind} "
                   f"proc={res.get('process')} class={res.get('class')} title={res.get('title')!r}")
     if res.get("ok"):
+        _memory.update_current_turn(route="close_active_window")
+        _sync_recent_turns()
         say_localized("Closing the current window.", "Current window band kar raha hoon.")
     elif kind == "guarded":
+        _memory.update_current_turn(route="error", meta={"error": "Window close guarded"})
+        _sync_recent_turns()
         say_localized("I can't close that window.", "Ye window band nahi kar sakta.", mode="warning")
     else:
+        _memory.update_current_turn(route="error", meta={"error": "Could not close active window"})
+        _sync_recent_turns()
         say_localized("I could not close the current window.", "Current window band nahi ho paya.", mode="warning")
 
 
+_DUMMY_CLOSE_TARGETS = {
+    "this", "it", "that", "isko", "ise", "current", "active", "karan", "ye", "yeh", "window",
+}
+
+
 def smart_close_app(name: str):
+    raw_tok = re.sub(r"\s+", " ", str(name or "")).strip().lower()
+    if raw_tok in _DUMMY_CLOSE_TARGETS or re.sub(r"\b(the|my|window)\b", "", raw_tok).strip() in _DUMMY_CLOSE_TARGETS:
+        _handle_close_active_window()
+        return
     name = clean_app_target(name)
+    if name in _DUMMY_CLOSE_TARGETS:
+        _handle_close_active_window()
+        return
     if name:
         name = canonicalize_app_name(name)
     if not name:
@@ -874,7 +1040,11 @@ def smart_close_app(name: str):
         if best_score >= 65:
             entry = APP_REGISTRY[best]; name = best
         else:
+            _memory.update_current_turn(route="error", meta={"error": f"App {name} not found", "failed_cmd": f"close {name}"})
+            _sync_recent_turns()
             speak(f"I could not find {name} to close.", mode="warning"); return
+    _memory.update_current_turn(route=f"close_app:{name}", meta={"app": name})
+    _sync_recent_turns()
     beep_working(2)
     log("ACTION", f"Closing '{name}'")
     closed = False
@@ -1018,11 +1188,12 @@ def clean_search_query(raw: str) -> str:
 
     return q.strip(".,?!;: ").strip()
 
-def search_in_browser(query: str, browser: str = "chrome"):
+def search_in_browser(query: str, browser: str = "chrome", speak_confirmation: bool = True):
+    import urllib.parse
     beep_working(1)
     clean = clean_search_query(query) or query
     log("ACTION", f"Search: '{clean}' in {browser}")
-    qe = clean.replace(" ","+")
+    qe = urllib.parse.quote_plus(clean)
     if browser == "edge":   url = f"https://www.bing.com/search?q={qe}";                   path = EDGE_PATH;    name = "Edge"
     elif browser == "brave":url = f"https://www.google.com/search?q={qe}";                 path = BRAVE_PATH;   name = "Brave"
     elif browser == "youtube":url = f"https://www.youtube.com/results?search_query={qe}";  path = BROWSER_PATH; name = "YouTube"
@@ -1033,7 +1204,8 @@ def search_in_browser(query: str, browser: str = "chrome"):
     except: _start(url)
     time.sleep(1.5)
     actions.maximize_active_window()
-    speak(f"Searching {clean} on {name}.")
+    if speak_confirmation:
+        speak(f"Searching {clean} on {name}.")
 
 # ========= YOUTUBE PLAY =========
 def youtube_play_song(query: str):
@@ -1123,8 +1295,16 @@ from command_handlers import (
     handle_active_media_toggle,
     handle_cloud_command,
     handle_desktop_automation,
+    handle_ecosystem_command,
+    handle_file_explorer_command,
+    handle_messaging_command,
+    handle_narrated_message_check,
     handle_notification_recall,
     handle_relay_command,
+    handle_system_admin_command,
+    handle_system_control_command,
+    handle_watcher_command,
+    handle_web_intel_command,
     is_desktop_automation_active,
     is_notification_recall_command,
     immediate_restart,
@@ -1142,11 +1322,23 @@ from command_handlers import (
 )
 
 # ========= BEEPS =========
+def _allow_assistant_beep() -> bool:
+    try:
+        import audio_guard
+        return audio_guard.should_play_assistant_beep()
+    except Exception:
+        return True
+
+
 def beep_wake_confirm():
+    if not _allow_assistant_beep():
+        return
     try: winsound.Beep(1200,150); time.sleep(0.05); winsound.Beep(1200,150)
     except: pass
 
 def beep_working(times=2):
+    if not _allow_assistant_beep():
+        return
     try:
         for _ in range(times): winsound.Beep(900,120); time.sleep(0.04)
     except: pass
@@ -1198,6 +1390,18 @@ COMMAND_VERBS_FOR_FILLER = [
     "set","switch","show","go to","volume","brightness","mute","unmute","shutdown","restart","pause","resume",
 ]
 
+_ENGLISH_SAFE_WORDS = {
+    "ago", "also", "are", "away", "back", "best", "come", "done", "down",
+    "each", "even", "file", "find", "from", "good", "have", "here", "just",
+    "keep", "last", "late", "like", "look", "make", "more", "most", "much",
+    "must", "name", "near", "need", "next", "only", "open", "over", "part",
+    "play", "read", "real", "rest", "said", "same", "save", "send", "show",
+    "some", "soon", "stop", "sure", "take", "talk", "tell", "than", "that",
+    "them", "then", "they", "this", "time", "turn", "very", "wait", "want",
+    "well", "were", "what", "when", "will", "with", "work", "year", "your",
+}
+
+
 def translate_hindi(cmd: str) -> str:
     lc = cmd.lower().strip()
     for filler in FILLER_PHRASES:
@@ -1208,16 +1412,22 @@ def translate_hindi(cmd: str) -> str:
             rest = lc[len(filler):].strip()
             if rest.split() and rest.split()[0] in COMMAND_VERBS_FOR_FILLER: lc = rest
     for english, variants in HINDI_MAP.items():
-        for v in variants:
-            if v in lc: lc = lc.replace(v, english)
+        for v in sorted(variants, key=len, reverse=True):
+            pat = r"(?<!\w)" + re.escape(v) + r"(?!\w)"
+            if re.search(pat, lc):
+                lc = re.sub(pat, english, lc)
     words = lc.split(); new_words = []
     for word in words:
+        w_clean = word.strip(".,!?;:\"'")
         best, best_score = word, 0
-        for english, variants in HINDI_MAP.items():
-            for v in variants:
-                if " " not in v:
-                    s = fuzz.ratio(word, v)
-                    if s > best_score and s >= 78: best_score = s; best = english.split()[0]
+        if len(w_clean) >= 5 and w_clean not in _ENGLISH_SAFE_WORDS:
+            for english, variants in HINDI_MAP.items():
+                for v in variants:
+                    if " " not in v and len(v) >= 4:
+                        s = fuzz.ratio(w_clean, v)
+                        if s > best_score and s >= 88:
+                            best_score = s
+                            best = english.split()[0]
         new_words.append(best)
     result = " ".join(new_words)
     if result != cmd.lower().strip(): log("INFO", f"Hindi: '{cmd}' -> '{result}'")
@@ -1227,32 +1437,32 @@ def translate_hindi(cmd: str) -> str:
 def get_greeting_response(lang: str | None = None) -> str:
     if is_hinglish_mode(lang):
         return random.choice([
-            "Main ekdam badhiya hoon Ariyan, batao aaj kya karna hai?",
-            "Namaste Ariyan! Coach ready hai, batao kya kaam karna hai?",
-            "Haan boss, bilkul ready hoon! Kya command hai?",
+            "Main bilkul theek hoon Ariyan, bataiye aaj aapki kya madad karun?",
+            "Namaste Ariyan! Insane bilkul ready hai, bataiye kya kaam hai?",
+            "Ji Ariyan, main bilkul taiyar hoon! Bataiye kya karna chahiye?",
         ])
     hour = datetime.now().hour
     if hour < 12:
-        return random.choice(["Good morning Ariyan! Hope you slept well. Your Coach is ready.",
-                               "Morning boss! What is the first task today?",
-                               "Good morning! Let us make today count. What should we start with?"])
+        return random.choice(["Good morning Ariyan! Hope you slept well. Insane is ready to help.",
+                               "Good morning Ariyan! What is the first task today?",
+                               "Good morning! Let us make today count. How can I help you?"])
     elif hour < 17:
-        return random.choice(["Good afternoon Ariyan! How is the day going? Coach is ready.",
-                               "Afternoon boss! Ready for commands. What can I help with?",
-                               "Hey Ariyan, good afternoon. Your Coach is standing by."])
+        return random.choice(["Good afternoon Ariyan! How is your day going? Insane is ready.",
+                               "Good afternoon Ariyan! Ready whenever you need me.",
+                               "Hello Ariyan, good afternoon. Insane is standing by for you."])
     elif hour < 21:
-        return random.choice(["Good evening Ariyan! How was your day? Coach is here.",
-                               "Evening boss! Ready and listening. What do you need?",
+        return random.choice(["Good evening Ariyan! How was your day? Insane is here.",
+                               "Good evening Ariyan! Ready and listening. What would you like to do?",
                                "Good evening Ariyan. Hope the day went well. I am at your service."])
     else:
-        return random.choice(["Good night Ariyan! Wrapping things up? Coach is still here.",
-                               "It is late, boss. What can I do before you rest?",
-                               "Good night! Still here if you need anything."])
+        return random.choice(["Good night Ariyan! Wrapping things up? Insane is still here for you.",
+                               "It is getting late, Ariyan. Anything I can help with before you rest?",
+                               "Good evening Ariyan! Still here whenever you need anything."])
 
 PRAISE_RESPONSES = [
-    "Thank you boss, that means a lot to your Coach.","Thanks Ariyan, happy to serve anytime.",
-    "You built me, so you are the real legend here.","Thank you Ariyan, I will keep doing my best for you.",
-    "Appreciated boss! Tell me the next thing to do.","That is what a good Coach does. What is next?",
+    "Thank you Ariyan, happy to help anytime.","You are most welcome, Ariyan.",
+    "You built me, so full credit goes to you, Ariyan.","Thank you Ariyan, always glad to assist you.",
+    "Appreciated Ariyan! Let me know what you would like next.","Always at your service, Ariyan.",
 ]
 FUN_FACTS = [
     "Your brain uses about twenty percent of your body energy even at rest.",
@@ -1275,13 +1485,13 @@ QUICK_ANSWERS = {
     "what is electricity":"Electricity is the flow of electric charge through a conductor like a wire.",
     "how many planets":"There are 8 planets: Mercury, Venus, Earth, Mars, Jupiter, Saturn, Uranus, and Neptune.",
     "what is dna":"DNA carries the genetic instructions for all living organisms.",
-    "who made you":"You made me, Ariyan. You coded me in Python. I am your Coach.",
-    "who built you":"You built me Ariyan. I am Coach, your custom Python voice assistant.",
-    "who created you":"You created me, Ariyan. I am Coach, a product of your hard work in Python.",
-    "what is your name":"My name is Coach. You gave me that name and built me yourself.",
-    "who are you":"I am Coach, your personal AI desktop assistant built in Python by you.",
-    "what can you do":"I can open apps, search the web, control volume and brightness, switch windows, play YouTube, toggle WiFi, and much more boss.",
-    "are you an ai":"Yes, I am Coach, your AI assistant built by you.",
+    "who made you":"You made me, Ariyan. You coded me in Python. I am Insane, your personal assistant.",
+    "who built you":"You built me Ariyan. I am Insane, your custom Python voice assistant.",
+    "who created you":"You created me, Ariyan. I am Insane, built by your hard work in Python.",
+    "what is your name":"My name is Insane. You gave me that name and built me yourself.",
+    "who are you":"I am Insane, your personal AI desktop assistant built in Python by you.",
+    "what can you do":"I can open apps, search files, monitor system status, check notifications, search the web, and assist you across Windows.",
+    "are you an ai":"Yes, I am Insane, your AI assistant built by you.",
     "how are you":"I am doing great, always ready to help.",
     "how are you doing":"I am doing well. What can I do for you?",
     "are you there":"Yes, I am right here.",
@@ -1295,7 +1505,7 @@ QUICK_ANSWERS = {
     "you are the best":"Thank you, but you built me so you are the real legend.",
     "i love you":"Thank you Ariyan. I am always here for you.",
     "you are amazing":"Thank you. You are the one who made me amazing.",
-    "introduce yourself":"I am Coach, your personal desktop assistant. I control your PC, open apps, search the web, and answer questions. Built by you, for you.",
+    "introduce yourself":"I am Insane, your personal desktop AI assistant. I manage your PC, open apps, search files, and answer questions — built by you.",
     "what is python":"Python is a popular programming language. You are using it to build me.",
     "what is ai":"AI stands for Artificial Intelligence — machines that perform tasks requiring human intelligence.",
     "who is einstein":"Albert Einstein was a German physicist who developed the theory of relativity.",
@@ -1315,9 +1525,9 @@ QUICK_ANSWERS = {
     "say something funny":"I tried to write a joke about AI but it was too artificial.",
     "what is the meaning of life":"According to the Hitchhiker's Guide to the Galaxy, the answer is 42.",
     "can you rap":"I open your apps, I search the web, I control your PC, I never go to bed.",
-    "are you better than siri":"I was built specifically for you by you. So absolutely yes, boss.",
-    "are you better than alexa":"I am more personal than Alexa. You built me yourself. Coach beats them all.",
-    "are you better than google assistant":"I run locally on your PC and know you personally. Coach wins.",
+    "are you better than siri":"I was built specifically for you by you, Ariyan.",
+    "are you better than alexa":"I run right on your Windows PC and know your workflow.",
+    "are you better than google assistant":"I run locally on your PC and work across your apps for you.",
 }
 
 def get_quick_answer(cmd: str):
@@ -1375,102 +1585,385 @@ def handle_pending(cmd: str) -> bool:
     pending_action = None; return True
 
 # ========= LISTEN =========
-def listen_once(timeout: int = 12) -> str:
+def _env_float(name: str, default: float, low: float, high: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(low, min(high, float(raw)))
+    except Exception:
+        return default
+
+
+def _capture_voiced_segment(
+    timeout: float,
+    pause_seconds: float,
+    max_utterance_seconds: float,
+    mic_idx: int | None,
+    log_listening: bool = True,
+    live_preview_fn=None,
+    speaker_monitor=None,
+):
+    """Capture one VAD-gated speech segment with adaptive pause, live preview, & echo guard."""
+    global _user_speaking, _last_capture_meta
+    import queue as _q
+
+    terminate_live_transcript()
+    my_turn = _next_listen_turn_id()
+    _last_capture_meta = {"turn_id": my_turn, "discarded_echo": False}
+
+    monitor = speaker_monitor
+    echo_mode = "off"
+    if monitor is not None:
+        import audio_guard
+        echo_mode = audio_guard.get_speaker_echo_mode()
+        if echo_mode == "off":
+            echo_mode = "smart"
+    elif getattr(sd, "__file__", None):
+        import audio_guard
+        echo_mode = audio_guard.get_speaker_echo_mode()
+        if echo_mode != "off":
+            monitor = audio_guard.get_speaker_monitor()
+
+    q = _q.Queue()
+    chunk_size = int(SAMPLE_RATE * 0.04)
+    silence_chunks = speech_chunks = 0
+    chunks = []
+    mic_env: list[float] = []
+    spk_env: list[float] = []
+    voiced_mic_env: list[float] = []
+    bleed_samples: list[float] = []
+    started = False
+    silence_needed = max(10, int(round(pause_seconds / 0.04)))
+    speech_needed = 3
+    idle_max_chunks = max(1, int(round(timeout * 25)))
+    utterance_max_chunks = max(idle_max_chunks, int(round(max_utterance_seconds * 25)))
+    sil_threshold = 0.007
+
+    live_mode = stt_engine.get_live_transcript_mode()
+    live_interval = stt_engine.get_live_transcript_interval()
+    live_state = {"seq": 0, "inflight": False, "last_ts": 0.0}
+    live_lock = threading.Lock()
+    preview_fn = live_preview_fn or stt_engine.transcribe_partial_gemini
+
+    def _cur_bleed_baseline() -> float:
+        if not bleed_samples:
+            return 0.0
+        s = sorted(bleed_samples[-40:])
+        return float(s[len(s) // 2])
+
+    def _maybe_dispatch_partial() -> None:
+        if live_mode != "gemini_chunked" or not started or not chunks:
+            return
+        if not _is_listen_turn_current(my_turn):
+            return
+        # Skip wasted partial STT requests only when buffered audio sits flat at ambient bleed floor.
+        dyn_floor = max(0.0008, _cur_bleed_baseline() * 1.25)
+        if monitor is not None and spk_env and spk_env[-1] >= 0.02:
+            if not voiced_mic_env or max(mic_env[-12:]) <= dyn_floor:
+                return
+        now = time.monotonic()
+        with live_lock:
+            if live_state["inflight"] or (now - live_state["last_ts"]) < live_interval:
+                return
+            live_state["inflight"] = True
+            live_state["last_ts"] = now
+            live_state["seq"] += 1
+            my_seq = live_state["seq"]
+        snap_src = np.concatenate(chunks[-int(SAMPLE_RATE * 15 // chunk_size) :]).flatten().astype(np.float32)
+        snap_bytes = snap_src.tobytes()
+
+        def _worker() -> None:
+            try:
+                snap_copy = np.frombuffer(snap_bytes, dtype=np.float32).copy()
+                trimmed = stt_engine.trim_voiced_audio(snap_copy, SAMPLE_RATE)
+                if trimmed.size < int(SAMPLE_RATE * 0.25):
+                    return
+                partial = preview_fn(trimmed, SAMPLE_RATE)
+                if not partial or stt_engine.is_capture_blocked():
+                    return
+                if not _is_listen_turn_current(my_turn):
+                    return
+                with live_lock:
+                    if my_seq != live_state["seq"] or not _user_speaking:
+                        return
+                render_live_transcript(partial, turn_id=my_turn)
+            except Exception:
+                pass
+            finally:
+                with live_lock:
+                    if my_seq == live_state["seq"]:
+                        live_state["inflight"] = False
+
+        threading.Thread(target=_worker, name=f"insane-live-preview-{my_turn}", daemon=True).start()
+
+    def _cb(indata, frames, t, s):
+        q.put(indata.copy())
+
+    if log_listening:
+        log("INFO", "Listening...")
+
+    try:
+        stream_ctx = sd.InputStream(samplerate=SAMPLE_RATE, channels=1, device=mic_idx,
+                                    blocksize=chunk_size, dtype="float32", callback=_cb)
+    except Exception as mic_err:
+        if mic_idx is not None:
+            log("WARN", f"Mic device {mic_idx} failed ({mic_err}); falling back to system default.")
+            stream_ctx = sd.InputStream(samplerate=SAMPLE_RATE, channels=1, device=None,
+                                        blocksize=chunk_size, dtype="float32", callback=_cb)
+        else:
+            raise
+
+    try:
+        with stream_ctx:
+            idx = 0
+            limit = idle_max_chunks
+            while idx < limit:
+                idx += 1
+                if stt_engine.is_capture_blocked():
+                    terminate_live_transcript()
+                    _last_capture_meta = {"turn_id": my_turn, "discarded_echo": True}
+                    log("INFO", "Echo lock: TTS active - discarding microphone capture")
+                    _bridge_set_state("idle", speaker="none", audio_level=0.0, status_text="")
+                    return None
+                try:
+                    chunk = q.get(timeout=0.15)
+                except Exception:
+                    continue
+                rms = float(np.sqrt(np.mean(chunk ** 2)))
+                spk_level = float(monitor.sample_acoustic_level()) if monitor is not None else 0.0
+                if monitor is not None and echo_mode != "off":
+                    import audio_guard
+                    eff_threshold = audio_guard.compute_adaptive_threshold(
+                        sil_threshold, spk_level, mode=echo_mode
+                    )
+                    strict_blocked = (echo_mode == "strict" and spk_level >= 0.015)
+                else:
+                    eff_threshold = sil_threshold
+                    strict_blocked = False
+                level = min(1.0, max(0.0, rms / 0.12))
+                chunks.append(chunk.copy())
+                is_user_voiced = (not strict_blocked) and (rms > eff_threshold)
+                if not started:
+                    if is_user_voiced:
+                        speech_chunks += 1
+                        silence_chunks = 0
+                        voiced_mic_env.append(rms)
+                        if speech_chunks >= speech_needed:
+                            started = True
+                            _user_speaking = True
+                            mic_env.append(rms)
+                            spk_env.append(spk_level)
+                            live_state["last_ts"] = time.monotonic() - live_interval * 0.5
+                            limit = max(limit, idx + utterance_max_chunks)
+                    else:
+                        speech_chunks = 0
+                        voiced_mic_env.clear()
+                        if spk_level >= 0.012:
+                            bleed_samples.append(rms)
+                            if len(bleed_samples) > 60:
+                                bleed_samples = bleed_samples[-60:]
+                        if len(chunks) > 75:
+                            chunks = chunks[-10:]
+                else:
+                    mic_env.append(rms)
+                    spk_env.append(spk_level)
+                    # Let silence advance when mic settles back down to speaker bleed floor
+                    active_floor = max(sil_threshold, eff_threshold * 0.72)
+                    if (not strict_blocked) and (rms > active_floor):
+                        silence_chunks = 0
+                        voiced_mic_env.append(rms)
+                        _bridge_set_state("listening", speaker="user", audio_level=level, status_text="")
+                        _maybe_dispatch_partial()
+                    else:
+                        if spk_level >= 0.012:
+                            bleed_samples.append(rms)
+                            if len(bleed_samples) > 60:
+                                bleed_samples = bleed_samples[-60:]
+                        _bridge_set_state("listening", speaker="user", audio_level=level, status_text="")
+                        silence_chunks += 1
+                        if silence_chunks >= silence_needed:
+                            break
+    finally:
+        _user_speaking = False
+        with live_lock:
+            live_state["seq"] += 1
+        _invalidate_listen_turn_id(my_turn)
+        terminate_live_transcript()
+
+    if not started or not chunks:
+        return None
+    bleed_baseline_val = _cur_bleed_baseline()
+    voiced_p90_val = 0.0
+    if monitor is not None and echo_mode != "off" and mic_env:
+        import audio_guard
+        voiced_p90_val = audio_guard.compute_voiced_p90(voiced_mic_env or mic_env)
+        verdict = audio_guard.classify_speaker_bleed(
+            mic_env,
+            spk_env,
+            mode=echo_mode,
+            base_threshold=sil_threshold,
+            has_live_partial=bool(_last_live_preview_by_turn.get(my_turn)),
+            voiced_p90=voiced_p90_val,
+            bleed_baseline=bleed_baseline_val,
+        )
+        if verdict.get("is_bleed"):
+            _last_capture_meta = {
+                "turn_id": my_turn,
+                "discarded_echo": True,
+                "discarded_speaker": True,
+                "max_spk": max(spk_env) if spk_env else 0.0,
+            }
+            log(
+                "ECHO_GUARD",
+                f"Ignoring speaker playback ({verdict['reason']} "
+                f"spk={verdict['spk_med']:.3f} mic={verdict['mic_med']:.3f} "
+                f"p90={verdict.get('voiced_p90', 0.0):.3f} base={verdict.get('bleed_baseline', 0.0):.3f} "
+                f"corr={verdict['corr']:.2f})",
+            )
+            _bridge_set_state("idle", speaker="none", audio_level=0.0, status_text="")
+            return None
+    _last_capture_meta = {
+        "turn_id": my_turn,
+        "discarded_echo": False,
+        "max_spk": max(spk_env) if spk_env else 0.0,
+        "voiced_p90": voiced_p90_val,
+        "bleed_baseline": bleed_baseline_val,
+    }
+    audio_np = np.concatenate(chunks).flatten().astype(np.float32)
+    audio_np = stt_engine.trim_voiced_audio(audio_np, SAMPLE_RATE)
+    if audio_np.size < int(SAMPLE_RATE * 0.15) or np.abs(audio_np).max() < 0.003:
+        return None
+    return audio_np
+
+
+_audio_ducking_checked = False
+
+
+def _ensure_audio_ducking_disabled_once() -> None:
+    global _audio_ducking_checked
+    if _audio_ducking_checked:
+        return
+    _audio_ducking_checked = True
+    if _env_bool("DISABLE_AUDIO_DUCKING", True):
+        if actions.ensure_no_audio_ducking():
+            log("INFO", "Windows Communications audio ducking set to 'Do nothing' (speaker volume & bass protected)")
+
+
+def listen_once(timeout: int = 12, allow_continuation: bool = True) -> str:
     """Capture voiced speech, drive ~25Hz RMS levels to the notch bridge, then STT.
 
-    Half-duplex echo lock: never records while TTS is speaking and waits out
-    the 650ms post-TTS cooldown + drains stale mic frames before listening.
-    Speech is only sent to STT when local RMS/VAD detects real voice activity.
+    Pause-tolerant adaptive VAD:
+    - Waits ~1.4s-1.8s (VAD_PAUSE_SECONDS, default 1.55s) of trailing silence
+      once speech starts, up to VAD_MAX_UTTERANCE_SECONDS (default 20s).
+    - If the first chunk ends mid-thought (dangling connector/verb), opens one
+      brief continuation window (~1.8s) and stitches both chunks together.
     """
-    global _last_stt_result, _translation_reference_source, _current_lang, _user_speaking
+    global _last_stt_result, _translation_reference_source, _current_lang, _last_listen_discarded_by_echo, _trace_capture_turn
+    _last_listen_discarded_by_echo = False
     try:
-        import queue as _q
-
+        _ensure_audio_ducking_disabled_once()
         if stt_engine.is_tts_active() or stt_engine.is_capture_blocked():
             log("INFO", "Echo lock: waiting for TTS + cooldown before listening...")
             stt_engine.wait_for_capture_clear()
             if stt_engine.is_capture_blocked():
+                _last_listen_discarded_by_echo = True
                 return ""
         mic_idx = get_mic_device_index()
-        # Flush any residual echo / stale input frames after TTS.
         stt_engine.drain_input_buffer(0.12, SAMPLE_RATE, mic_idx)
 
-        q = _q.Queue()
-        # 40ms frames => up to 25Hz level updates (throttled again by bridge).
-        chunk_size = int(SAMPLE_RATE * 0.04)
-        silence_chunks = speech_chunks = 0
-        chunks = []; started = False
-        silence_needed = 38   # ~1.5s trailing silence
-        speech_needed = 3     # ~120ms voiced to trigger recording
-        max_chunks = timeout * 25
-        sil_threshold = 0.007
+        pause_sec = _env_float("VAD_PAUSE_SECONDS", 1.55, 0.8, 4.0)
+        max_utt_sec = _env_float("VAD_MAX_UTTERANCE_SECONDS", 20.0, 5.0, 45.0)
+        cont_sec = _env_float("VAD_CONTINUATION_SECONDS", 1.8, 0.8, 4.0)
 
-        def _cb(indata, frames, t, s):
-            q.put(indata.copy())
-
-        # Ambient listening stays idle (zero bridge traffic) until speech is detected.
-        log("INFO","Listening...")
-
-        try:
-            stream_ctx = sd.InputStream(samplerate=SAMPLE_RATE, channels=1, device=mic_idx,
-                                        blocksize=chunk_size, dtype="float32", callback=_cb)
-        except Exception as mic_err:
-            if mic_idx is not None:
-                log("WARN", f"Mic device {mic_idx} failed ({mic_err}); falling back to system default.")
-                stream_ctx = sd.InputStream(samplerate=SAMPLE_RATE, channels=1, device=None,
-                                            blocksize=chunk_size, dtype="float32", callback=_cb)
-            else:
-                raise
-
-        try:
-            with stream_ctx:
-                for _ in range(max_chunks):
-                    # Abort capture immediately if TTS starts (never record our own voice).
-                    if stt_engine.is_capture_blocked():
-                        log("INFO", "Echo lock: TTS active - discarding microphone capture")
-                        _bridge_set_state("idle", speaker="none", audio_level=0.0, status_text="")
-                        return ""
-                    try: chunk = q.get(timeout=0.15)
-                    except Exception: continue
-                    rms = float(np.sqrt(np.mean(chunk ** 2)))
-                    level = min(1.0, max(0.0, rms / 0.12))
-                    chunks.append(chunk.copy())
-                    if rms > sil_threshold:
-                        speech_chunks += 1; silence_chunks = 0
-                        if speech_chunks >= speech_needed and not started:
-                            started = True
-                            _user_speaking = True
-                        if started:
-                            _bridge_set_state("listening", speaker="user", audio_level=level, status_text="")
-                    else:
-                        if started:
-                            _bridge_set_state("listening", speaker="user", audio_level=level, status_text="")
-                            silence_chunks += 1
-                            if silence_chunks >= silence_needed: break
-                        elif len(chunks) > 75:
-                            chunks = chunks[-10:]
-        finally:
-            _user_speaking = False
-
-        if not started or not chunks:
+        audio_np = _capture_voiced_segment(
+            timeout=float(timeout),
+            pause_seconds=pause_sec,
+            max_utterance_seconds=max_utt_sec,
+            mic_idx=mic_idx,
+            log_listening=True,
+        )
+        if audio_np is None:
+            if _last_capture_meta.get("discarded_echo"):
+                _last_listen_discarded_by_echo = True
             _bridge_set_state("idle", speaker="none", audio_level=0.0, status_text="")
             return ""
-        audio_np = np.concatenate(chunks).flatten().astype(np.float32)
-        # Only send RMS-voiced speech (trim pre-roll/trailing silence & hum).
-        audio_np = stt_engine.trim_voiced_audio(audio_np, SAMPLE_RATE)
-        if audio_np.size < int(SAMPLE_RATE * 0.15) or np.abs(audio_np).max() < 0.005:
-            _bridge_set_state("idle", speaker="none", audio_level=0.0, status_text="")
-            return ""
+
+        trace_logger.new_turn()
+        _trace_capture_turn = True
+        trace_logger.trace(
+            "CAPTURE",
+            f"dur={float(audio_np.size) / float(SAMPLE_RATE or 16000):.2f}s "
+            f"max_spk={float(_last_capture_meta.get('max_spk', 0.0) or 0.0):.3f}",
+        )
+
+        capture_turn_id = int(_last_capture_meta.get("turn_id") or 0)
+        live_preview = _last_live_preview_by_turn.pop(capture_turn_id, "")
+
         _bridge_set_state("thinking", speaker="none", audio_level=0.0, status_text="")
         result = stt_engine.transcribe_audio(audio_np, SAMPLE_RATE)
         command_text, lang = stt_engine.resolve_command_text(result)
-        _current_lang = lang or "en"
         raw_heard = str(result.get("raw_text") or command_text or "").strip()
+
+        dur_s = float(audio_np.size) / float(SAMPLE_RATE or 16000)
+        final_words = [w for w in raw_heard.split() if w.strip(",.?!")]
+        preview_words = [w for w in live_preview.split() if w.strip(",.?!")]
+        if live_preview and len(preview_words) >= 3 and len(final_words) <= 1 and dur_s >= 1.2:
+            log(
+                "STT_DIAG",
+                f"Partial/final mismatch (turn={capture_turn_id} dur={dur_s:.2f}s "
+                f"partial={live_preview!r} final={raw_heard!r}); retrying full pass",
+            )
+            retry_res = stt_engine.transcribe_audio(audio_np, SAMPLE_RATE)
+            retry_cmd, retry_lang = stt_engine.resolve_command_text(retry_res)
+            retry_raw = str(retry_res.get("raw_text") or retry_cmd or "").strip()
+            if len(retry_raw.split()) >= 2:
+                result = retry_res
+                command_text, lang = retry_cmd, retry_lang
+                raw_heard = retry_raw
+            else:
+                # Preserve the richer captured preview rather than dropping a full question to 'Insane'
+                log("STT_DIAG", f"Preserving richer live preview after short final: {live_preview!r}")
+                raw_heard = live_preview
+                command_text = live_preview
+                result = dict(result)
+                result["raw_text"] = live_preview
+                result["english_text"] = live_preview
+
+        _current_lang = lang or "en"
+
+        # Semantic continuation grace window if utterance was cut off mid-thought
+        if allow_continuation and (raw_heard or command_text):
+            import intent_repair
+            check_target = raw_heard or command_text
+            if intent_repair.needs_continuation(check_target) or intent_repair.needs_continuation(command_text):
+                log("INFO", f"Incomplete utterance detected ('{check_target}') — opening {cont_sec:.1f}s continuation window")
+                cont_audio = _capture_voiced_segment(
+                    timeout=cont_sec,
+                    pause_seconds=min(pause_sec, 1.2),
+                    max_utterance_seconds=max(6.0, max_utt_sec / 2.0),
+                    mic_idx=mic_idx,
+                    log_listening=False,
+                )
+                if cont_audio is not None:
+                    _bridge_set_state("thinking", speaker="none", audio_level=0.0, status_text="")
+                    res2 = stt_engine.transcribe_audio(cont_audio, SAMPLE_RATE)
+                    cmd2, lang2 = stt_engine.resolve_command_text(res2)
+                    raw2 = str(res2.get("raw_text") or cmd2 or "").strip()
+                    if raw2 or cmd2:
+                        raw_heard = intent_repair.stitch_utterances(raw_heard, raw2)
+                        command_text = intent_repair.stitch_utterances(command_text, cmd2)
+                        if lang2 in ("hi", "hinglish"):
+                            _current_lang = lang2
+                        lang = _current_lang
+                        result = dict(result)
+                        result["raw_text"] = raw_heard
+                        result["english_text"] = command_text
+                        result["stitched"] = True
+
         raw_norm = " ".join(raw_heard.split()).strip()
         raw_core = stt_engine.split_wake_word(raw_norm)[1].strip() if raw_norm else ""
         raw_tr = parse_translation_request(raw_norm) or parse_translation_request(raw_core)
-        # Keep raw Hinglish text for direct translation requests (so the phrase
-        # and target survive STT translation) and for phonetic wake aliases.
         if raw_tr:
             command_text = raw_norm
         elif raw_norm and stt_engine.detect_wake_word(raw_norm) and not stt_engine.detect_wake_word(command_text):
@@ -1482,6 +1975,11 @@ def listen_once(timeout: int = 12) -> str:
             _translation_reference_source = prev or _last_spoken_text or ""
         _last_stt_result = result
         transcript = " ".join(str(command_text or "").split()).strip().lower()
+        trace_logger.trace(
+            "STT",
+            f"provider={result.get('provider', '?')} lang={lang or '?'} "
+            f"text={str(transcript)[:70]!r}",
+        )
         if transcript:
             log("HEARD",
                 f"'{raw_heard}' -> '{transcript}' [lang={lang} "
@@ -1498,7 +1996,10 @@ def listen_once(timeout: int = 12) -> str:
 def listen_for_command() -> str:
     speak("Yes, I am listening."); beep_working(1)
     result = listen_once(timeout=10)
-    if not result: speak("Sorry, I did not catch that.")
+    if not result:
+        if _last_listen_discarded_by_echo or stt_engine.is_capture_blocked():
+            return ""
+        speak("Sorry, I did not catch that.")
     return result
 
 # ========= GEMINI AI =========
@@ -1545,55 +2046,79 @@ def ask_gemini(text: str, lang: str | None = None) -> str:
     _bridge_set_state("thinking", speaker="none", audio_level=0.0, status_text="Thinking")
     active_lang = lang or _current_lang
     try:
-        reply = _gemini_brain.chat(text, _conversation_history, lang=active_lang)
+        # Build chronological prior turns from ConversationMemory (all routes, not only chat)
+        mem_contents = _memory.to_gemini_contents(max_turns=10)
+        # Drop trailing open turn matching `text` so Gemini gets it once as the current user message
+        if (
+            mem_contents
+            and mem_contents[-1].get("role") == "user"
+            and mem_contents[-1].get("parts", [{}])[0].get("text", "").strip().lower() == str(text or "").strip().lower()
+        ):
+            mem_contents = mem_contents[:-1]
+        history = mem_contents if mem_contents else _conversation_history
+        mem_ctx = _memory.format_for_llm(max_chars=1400)
+
+        if hasattr(_gemini_brain, "chat_bilingual"):
+            bi = _gemini_brain.chat_bilingual(
+                text,
+                history,
+                lang=active_lang,
+                memory_context=mem_ctx,
+            )
+            if bi:
+                reply = bi.get("display") or bi.get("speech") or ""
+                if not hasattr(_gemini_brain, "last_suggested_action") or bi.get("suggested_action") is not None:
+                    try:
+                        _gemini_brain.last_suggested_action = bi.get("suggested_action")
+                    except Exception:
+                        pass
+                if reply:
+                    _conversation_history = (history + [
+                        {"role": "user", "parts": [{"text": text}]},
+                        {"role": "model", "parts": [{"text": reply}]},
+                    ])[-12:]
+                    return reply
+        reply = _gemini_brain.chat(
+            text,
+            history,
+            lang=active_lang,
+            memory_context=mem_ctx,
+        )
         if reply:
-            _conversation_history.append({"role": "user", "parts": [{"text": text}]})
-            _conversation_history.append({"role": "model", "parts": [{"text": reply}]})
-            if len(_conversation_history) > 10:
-                _conversation_history = _conversation_history[-10:]
+            _conversation_history = (history + [
+                {"role": "user", "parts": [{"text": text}]},
+                {"role": "model", "parts": [{"text": reply}]},
+            ])[-12:]
         return reply
     except Exception as e:
         log("ERROR", f"Gemini: {e}")
         set_error_state("Gemini error")
         return None
 
-# ========= AUTO-PASS =========
+# ========= STRICT WAKE GATE (narrow auto-pass only) =========
 def is_auto_pass(text: str) -> bool:
+    """Strict wake gate: only tiny deterministic exceptions pass without the wake word.
+
+    Allowed without wake word:
+    - capability questions ("what can you do")
+    - notification recall commands ("read my last notification")
+    - a fresh pending_slot / pending_action confirmation (10s TTL)
+
+    Everything else (greetings, arbitrary questions, praise, lyrics, noise)
+    requires the "insane" wake word (or explicit Ctrl+Shift+M / emergency stop).
     """
-    Greetings, questions, and praise always pass without wake word.
-    FIX: This works in both normal AND private mode — greetings need
-    no wake word regardless of mode.
-    """
-    t = text.lower().strip(); words = t.split()
-    if not words: return False
-    # Capability questions pass without a wake word in English / Hinglish / Hindi.
-    if is_capability_question(text): return True
-    if is_notification_recall_command(text): return True
-    greet_starters = [
-        "hello","hi","hey","yo","sup","howdy","hiya","greetings",
-        "good morning","good afternoon","good evening","good night","good day",
-        "what's up","whats up","how are you","how r you","how are u",
-        "good to see","nice to meet","are you there","you there",
-        "namaste","namaskar","adaab","sat sri akal",
-        "kya hal","kya haal","kaisa hai","kaise ho","kya scene",
-    ]
-    for g in greet_starters:
-        if t == g or t.startswith(g+" ") or t.startswith(g+",") or t.startswith(g+"."):
+    t = str(text or "").strip()
+    if not t:
+        return False
+    if is_capability_question(t):
+        return True
+    if is_notification_recall_command(t):
+        return True
+    try:
+        if _memory.has_recent_pending_reply(10.0):
             return True
-    if words[0] in ["hello","hi","hey","yo","sup","hiya","howdy","namaste","adaab"]: return True
-    q_words = ["what","who","how","why","when","where","which","whose",
-               "is","are","do","does","did","can","could","will","would",
-               "should","tell","explain","define","describe","show","list"]
-    if words[0] in q_words: return True
-    if t.endswith("?"): return True
-    for c in ["thank","thanks","great job","well done","nice work","awesome",
-              "amazing","fantastic","you are","you're","legend",
-              "shukriya","dhanyawad","zabardast","wah bhai","shandar"]:
-        if t.startswith(c) or f" {c} " in t: return True
-    for g in ["i think","i believe","i feel","tell me something","say something",
-              "fun fact","introduce yourself","what can you do","i have a question"]:
-        if t.startswith(g): return True
-    if parse_translation_request(text): return True
+    except Exception:
+        pass
     return False
 
 # ========= INTENT MATCHERS (live-log routing fixes) =========
@@ -1603,10 +2128,13 @@ def _norm_intent_text(text: str) -> str:
     return re.sub(r"\s+", " ", t).strip()
 
 _ACTIVE_WINDOW_CLOSE_PATTERNS = (
-    r"\bclose(?:d)?\s+(?:the\s+)?(?:(?:current|this|active|foreground|open|selected)\s+)?window\b",
-    r"\b(?:current|this|active|foreground|ye|yeh|is)\s+window\s+(?:ko\s+)?(?:band|close|shut)\s*(?:kar(?:o|do)?|kro|do|de|dena)?\b",
+    r"\bclose(?:d)?\s+(?:the\s+)?(?:(?:current|this|active|foreground|open|selected|karan)\s+)?window\b",
+    r"^close\s+(?:this|it)$",
+    r"\b(?:isko|ise)\s+(?:close|band|shut)\s*(?:kar(?:o|do)?|kro|do|de|dena)?\b",
+    r"\b(?:ye|yeh)\s+window\s+(?:ko\s+)?(?:close|band|shut)\s*(?:kar(?:o|do)?|kro|do|de|dena)?\b",
+    r"\b(?:current|this|active|foreground|karan|ye|yeh|is)\s+window\s+(?:ko\s+)?(?:band|close|shut)\s*(?:kar(?:o|do)?|kro|do|de|dena)?\b",
     r"\bwindow\s+(?:ko\s+)?(?:band|close|shut)\s*(?:kar(?:o|do)?|kro|do|de|dena)?\b",
-    r"\b(?:band|close|shut)\s*(?:kar(?:o|do)?|kro|do)?\s+(?:ye\s+|yeh\s+|is\s+|current\s+|this\s+)?window\b",
+    r"\b(?:band|close|shut)\s*(?:kar(?:o|do)?|kro|do)?\s+(?:ye\s+|yeh\s+|is\s+|current\s+|this\s+|karan\s+)?window\b",
     r"\bwindow\s+(?:ko\s+)?band\s+kar\s+do\b",
 )
 _ACTIVE_WINDOW_CLOSE_RE = re.compile("|".join(_ACTIVE_WINDOW_CLOSE_PATTERNS), re.IGNORECASE)
@@ -1622,7 +2150,10 @@ def is_active_window_close_command(text: str) -> bool:
 _SELF_SHUTDOWN_PATTERNS = (
     r"\b(?:shut\s*down|shutdown|turn\s+off|power\s+off|quit|exit|close|stop)\s+(?:yourself|yourselves|insane|assistant|coach)\b",
     r"\bturn\s+yourself\s+off\b",
-    r"\b(?:insane|assistant|coach)\s+(?:quit|exit|shut\s*down|shutdown|stop|close)\b",
+    r"\bshut\s+yourself\s+down\b",
+    r"\b(?:insane|assistant)\s+(?:quit|exit|shut\s*down|shutdown|stop|close)\b",
+    r"\b(?:shut\s*down|band|close|shut|exit|quit|stop)\s+(?:kar(?:o|do)?|kijiye)?\s*(?:khud(?:\s*ko)?|khudko|apne\s+aap(?:\s*ko)?)\b",
+    r"\b(?:khud\s+)?band\s+ho\s+jao\b",
     r"\b(?:khud(?:\s*ko)?|khudko|apne\s+aap(?:\s+ko)?)\s+(?:band|close|shut|off|exit|quit|stop)\b",
     r"\b(?:band|close|shut|exit|quit|stop)\s+(?:khud(?:\s*ko)?|khudko|apne\s+aap(?:\s+ko)?)\b",
     r"(?:खुद|स्वयं)\s*(?:को)?\s*(?:बंद|बन्द|close|shut|exit|quit|stop)",
@@ -1645,7 +2176,7 @@ _GREETING_RE = re.compile(
     r"(?:good\s+(?:morning|afternoon|evening|night|day)|morning|afternoon|evening|night)"
     r"|(?:hello|hi|hey|yo|howdy|hiya|greetings|namaste|namaskar|adaab|sat\s+sri\s+akal)"
     r"|(?:what'?s\s+up|whats\s+up|sup)"
-    r"|(?:kya\s+hal(?:\s+hai)?|kya\s+haal(?:\s+hai)?|kaisa\s+hai|kaise\s+ho)"
+    r"|(?:kya\s+hal(?:\s+hai)?|kya\s+haal(?:\s+hai)?|kaisa\s+hai|k[ae]i?se\s+ho)"
     r")"
     r"(?:\s+(?:there|ariyan|insane|coach|boss|bhai|dost|ji))?"
     r"$",
@@ -1780,8 +2311,297 @@ def handle_translation_request(text: str) -> bool:
         speak("Sorry, I could not translate that right now.", mode="warning")
     return True
 
+_CONTEXT_RESET_RE = re.compile(
+    r"\b(?:"
+    r"context\s+reset(?:\s+karo|\s+kar\s*do)?|"
+    r"reset\s+(?:the\s+)?(?:context|conversation|memory)|"
+    r"naya\s+topic|"
+    r"forget\s+(?:the\s+)?(?:previous\s+)?(?:conversation|chat|context)|"
+    r"clear\s+(?:the\s+)?(?:conversation|chat|memory|context)|"
+    r"start\s+fresh"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+_NEXT_VIDEO_PHRASES = (
+    "change the video", "change video", "next video", "agla video",
+    "video change karo", "video badlo", "next vid",
+)
+_NEXT_MUSIC_PHRASES = (
+    "change the music", "change music", "next music", "next song", "next track",
+    "skip song", "skip track", "agla gaana", "agla gana", "gaana badlo",
+    "gana badlo", "next gaana", "music change karo", "forward track",
+    "change mus", "next mus",
+)
+_PREV_VIDEO_PHRASES = (
+    "go to previous video", "previous video", "pichla video", "pehle wala video", "prev vid",
+)
+_PREV_MUSIC_PHRASES = (
+    "go to previous music", "previous music", "previous song", "previous track",
+    "last song", "last track", "back song", "pichla gaana", "pichla gana",
+    "pehle wala gaana", "pehle wala gana", "prev song", "prev music",
+)
+_STOP_MEDIA_PHRASES = (
+    "stop playing", "stop song", "stop music", "music band karo",
+    "gaana band karo", "gana band karo",
+)
+_PAUSE_MEDIA_EXACT = {
+    "pause", "pause it", "pause this", "pause the video", "pause video",
+    "pause the music", "pause music", "pause the song", "pause song",
+    "pause karo", "video roko", "gaana roko", "gana roko", "roko",
+}
+_PLAY_MEDIA_EXACT = {
+    "play", "resume", "continue", "play it", "play this", "play that",
+    "play the video", "play video", "play the music", "play music",
+    "play song", "resume music", "resume video", "continue music",
+    "video chalao", "chalao", "gaana chalao", "gana chalao", "play karo",
+}
+
+
+def parse_instant_media_volume(text: str) -> dict | None:
+    """Parse instant local EN/Hindi/Hinglish media & volume commands (0 LLM latency)."""
+    low = _norm_intent_text(text)
+    if not low:
+        return None
+    words = low.split()
+
+    # 1. Media Next / Change
+    if any(p in low for p in _NEXT_VIDEO_PHRASES):
+        return {"kind": "media", "action": "next", "prefer_video": True}
+    if any(p in low for p in _NEXT_MUSIC_PHRASES) or low == "skip":
+        return {"kind": "media", "action": "next", "prefer_video": False}
+
+    # 2. Media Previous
+    if any(p in low for p in _PREV_VIDEO_PHRASES):
+        return {"kind": "media", "action": "previous", "prefer_video": True}
+    if any(p in low for p in _PREV_MUSIC_PHRASES):
+        return {"kind": "media", "action": "previous", "prefer_video": False}
+
+    # 3. Media Stop / Pause / Play-Resume
+    if any(p in low for p in _STOP_MEDIA_PHRASES):
+        return {"kind": "media", "action": "stop", "prefer_video": False}
+    if low in _PAUSE_MEDIA_EXACT or any(
+        low.startswith(p) for p in ("pause music", "pause the music", "pause song", "pause the song", "pause the video", "pause video", "stop music")
+    ):
+        return {"kind": "media", "action": "pause", "prefer_video": "video" in low}
+    if low in _PLAY_MEDIA_EXACT:
+        return {"kind": "media", "action": "play", "prefer_video": "video" in low}
+
+    # 4. Volume Mute / Unmute (guard against "notifications mute" etc.)
+    if "notification" not in low and "instagram" not in low:
+        if any(p in low for p in (
+            "unmute", "awaz chalu karo", "awaaz chalu karo", "sound chalu karo", "awaz on karo", "awaaz on karo"
+        )):
+            return {"kind": "mute", "mute": False}
+        if low == "mute" or any(p in low for p in (
+            "mute volume", "mute audio", "mute sound", "mute karo",
+            "awaz band karo", "awaaz band karo", "sound band karo", "volume band karo", "volume mute",
+        )) or re.match(r"^(?:mute\s+|.+\s+mute)$", low):
+            return {"kind": "mute", "mute": True}
+
+    # 5. Volume Down / Up / Exact Percent
+    nums = [int(w) for w in low.replace("%", " ").split() if w.isdigit()]
+    has_vol_noun = bool(re.search(r"\b(?:volume|vol|sound|awaz|awaaz)\b", low))
+
+    if (has_vol_noun and any(w in words or w in low for w in (
+        "down", "decrease", "lower", "reduce", "less", "kam", "dhima", "dhimi", "dheemi"
+    ))) or low in ("quieter", "dhimi karo", "down vol", "vol down", "down the volume"):
+        val = nums[0] if nums else 10
+        is_abs = bool(nums and ("to " in low or " at " in low) and "to" in low.split("vol")[-1])
+        return {"kind": "volume_down", "value": val, "is_abs": is_abs}
+
+    if (has_vol_noun and any(w in words or w in low for w in (
+        "up", "increase", "raise", "higher", "more", "badhao", "badha", "tez"
+    ))) or low in ("louder", "tez karo", "up vol", "vol up", "up the volume"):
+        val = nums[0] if nums else 10
+        is_abs = bool(nums and ("to " in low or " at " in low) and "to" in low.split("vol")[-1])
+        return {"kind": "volume_up", "value": val, "is_abs": is_abs}
+
+    if any(p in low for p in (
+        "set volume", "change volume", "put volume", "volume to", "volume at", "volume ="
+    )) or (re.search(r"\bvolume\b", low) and nums):
+        return {"kind": "volume_set", "value": nums[0] if nums else None}
+
+    return None
+
+
+def handle_instant_media_volume(text: str, detected_lang: str | None = None) -> bool:
+    """Execute instant local media & volume commands before generic open/close/tab/chat routing."""
+    global pending_action
+    parsed = parse_instant_media_volume(text)
+    if not parsed:
+        return False
+
+    active_lang = detected_lang if detected_lang is not None else _current_lang
+    is_hi = is_hinglish_mode(active_lang)
+    kind = parsed["kind"]
+
+    if kind == "media":
+        action = parsed["action"]
+        prefer_video = bool(parsed.get("prefer_video"))
+        if action == "play":
+            if handle_active_media_toggle("playpause"):
+                return True
+            log("ACTION", "No active media found — falling back to YouTube preset")
+            youtube_play_song("")
+            return True
+        media_action(action, prefer_video=prefer_video)
+        return True
+
+    if kind == "mute":
+        control_mute(bool(parsed["mute"]))
+        return True
+
+    if kind == "volume_down":
+        n = int(parsed.get("value") or 10)
+        if parsed.get("is_abs"):
+            nv = max(0, min(100, n))
+            set_system_volume_raw(nv)
+        else:
+            cur = get_current_volume_percent()
+            nv = max(0, cur - n)
+            set_system_volume_raw(nv)
+        time.sleep(0.05)
+        speak(f"Volume {nv} percent par kar diya hai." if is_hi else f"Volume decreased to {nv} percent.")
+        return True
+
+    if kind == "volume_up":
+        n = int(parsed.get("value") or 10)
+        if parsed.get("is_abs"):
+            nv = max(0, min(100, n))
+            set_system_volume_raw(nv)
+        else:
+            cur = get_current_volume_percent()
+            nv = min(100, cur + n)
+            set_system_volume_raw(nv)
+        time.sleep(0.05)
+        speak(f"Volume {nv} percent par badha diya hai." if is_hi else f"Volume increased to {nv} percent.")
+        return True
+
+    if kind == "volume_set":
+        val = parsed.get("value")
+        if val is not None:
+            set_volume(int(val))
+        else:
+            speak("Kitna volume percent rakhna hai?" if is_hi else "What volume percentage?")
+            pending_action = "volume"
+        return True
+
+    return False
+
+
+def is_local_command_intent(text: str) -> bool:
+    """True when `text` expresses a clear local/action command (not passive background chatter)."""
+    low = _norm_intent_text(text)
+    if not low:
+        return False
+    if parse_instant_media_volume(low) is not None:
+        return True
+    if (
+        is_capability_question(low)
+        or is_notification_recall_command(low)
+        or is_self_shutdown_command(low)
+        or is_active_window_close_command(low)
+        or is_thanks_command(low)
+        or parse_translation_request(low) is not None
+        or parse_open_command(low) is not None
+    ):
+        return True
+    # Deterministic verified system controls beat chat/followups too.
+    try:
+        from system_controls import parse_system_control_intent
+        if parse_system_control_intent(low) is not None:
+            return True
+    except Exception:
+        pass
+    cmd_starters = (
+        "open ", "close ", "exit ", "quit ", "kill ", "launch ", "start ",
+        "switch to ", "go to ", "show me ", "bring up ", "focus ", "search ",
+        "play ", "set timer", "timer ", "alarm ", "remind ", "take screenshot", "screenshot",
+        "check ", "read ", "find ", "delete ", "restart ", "shutdown ",
+    )
+    if low.startswith(cmd_starters):
+        return True
+    cmd_keywords = (
+        "battery", "bty", "notes", "note ", "tasks", "task ",
+        "notification", "messages", "message ", "whatsapp", "instagram",
+        "weather", "mausam", "barish", "temperature", "news", "khabar", "samachar",
+        "matlab", "meaning", "briefing", "aaj ka status", "system status",
+        "disk space", "ram usage", "cpu", "wifi", "bluetooth", "disconnect",
+        "brightness", "dim screen", "settings",
+        "night mode", "new tab", "close tab", "next tab", "previous tab",
+        "kholo", "band karo", "band kar", "batao", "bataiye", "kijiye",
+        "file search", "wala file", "is file ko", "keep an eye", "nazar rakho",
+        "watch antigravity", "context reset", "naya topic", "forget previous",
+        "shut yourself", "apne aap ko", "band ho jao", "what time", "kya time",
+        "kitne baje", "samay", "tarikh", "date", "lock screen", "sleep",
+    )
+    return any(k in low for k in cmd_keywords)
+
+
+_SUGGESTED_ACTION_CONFIRM_RE = re.compile(
+    r"^(?:yes|yeah|yep|yup|haan|han|ha|ji|ji\s+haan|ok|okay|sure|karo|kar\s*do|kholo|khol\s*do|open\s+it|do\s+it|check\s+(?:it|karo)|go\s+ahead)\b",
+    re.IGNORECASE,
+)
+_SUGGESTED_ACTION_CANCEL_RE = re.compile(
+    r"^(?:no|nah|nope|nahi|mat\s+karo|rehne\s+do|cancel)\b",
+    re.IGNORECASE,
+)
+
+
+def _handle_pending_suggested_action(raw_text: str, detected_lang: str | None = None) -> bool:
+    """Execute a real suggested_action when user confirms ('Yes'/'Haan') instead of fake-chatting."""
+    slot = _memory.get_pending_slot()
+    action = {}
+    has_action = False
+    if isinstance(slot, dict) and slot.get("type") == "suggested_action":
+        action = slot.get("action") if isinstance(slot.get("action"), dict) else {}
+        has_action = bool(action)
+    if not has_action:
+        pending = _memory.get_pending_action()
+        if isinstance(pending, dict) and pending.get("type"):
+            action = pending
+            has_action = True
+    if not has_action:
+        return False
+    low = _norm_intent_text(raw_text)
+    if _SUGGESTED_ACTION_CANCEL_RE.match(low):
+        _memory.clear_pending_slot()
+        _memory.clear_pending_action()
+        if has_pending_context():
+            pop_context()
+        say_localized("Okay, I won't do that.", "Theek hai Ariyan, nahi karta.", lang=detected_lang or _current_lang)
+        return True
+    if not _SUGGESTED_ACTION_CONFIRM_RE.match(low):
+        return False
+
+    _memory.clear_pending_slot()
+    _memory.clear_pending_action()
+    if has_pending_context():
+        pop_context()
+    _last_ai_question.clear()
+
+    active_lang = detected_lang or _current_lang
+    from system_controls import execute_pending_action
+    res = execute_pending_action(action, lang=active_lang)
+    log("ACTION", f"Executed pending suggested_action={action} ok={res.get('ok')}")
+    _memory.update_current_turn(route=f"pending_action:{action.get('type', '')}", meta={"action": action})
+    _sync_recent_turns()
+    if not res.get("handled_speech") and res.get("speech"):
+        tts_txt = res.get("tts_text") if is_hinglish_mode(active_lang) else None
+        if tts_txt:
+            try:
+                speak(res["speech"], mode="answer" if res.get("ok") else "warning", tts_text=tts_txt)
+            except TypeError:
+                speak(res["speech"], mode="answer" if res.get("ok") else "warning")
+        else:
+            speak(res["speech"], mode="answer" if res.get("ok") else "warning")
+    return True
+
+
 # ========= MAIN COMMAND HANDLER =========
-def handle_command(raw: str, detected_lang: str | None = None):
+def _handle_command_impl(raw: str, detected_lang: str | None = None, _repaired: bool = False):
     global pending_action, silent_mode, free_commands_left, wake_word_use_count, _current_lang
 
     if _consume_kill_switch_abort("command"):
@@ -1791,6 +2611,18 @@ def handle_command(raw: str, detected_lang: str | None = None):
     active_lang = detected_lang if detected_lang is not None else _current_lang
 
     raw_low = raw.strip().lower()
+    if _CONTEXT_RESET_RE.search(raw_low):
+        clear_conversation_memory()
+        log("ACTION", "Conversation memory cleared by user command")
+        say_localized(
+            "Got it Ariyan, I cleared our previous conversation. Fresh start!",
+            "Theek hai Ariyan, purani baat clear kar di hai. Naye sire se baat karte hain!",
+            lang=active_lang,
+        )
+        return
+
+    if not _repaired:
+        _record_turn(user_text=raw, lang=active_lang)
     # Instant local "what can you do?" handler - zero network / zero LLM calls.
     cap_reply = get_capability_reply(raw_low)
     if cap_reply:
@@ -1816,13 +2648,60 @@ def handle_command(raw: str, detected_lang: str | None = None):
         _handle_close_active_window()
         return
 
+    # Structured pending_action confirmation ("Yes." after a chat offer) MUST execute real code first.
+    if _handle_pending_suggested_action(raw.strip(), detected_lang=active_lang):
+        return
+
+    # Structured WhatsApp/messaging slot-filling & real execution BEFORE translation/repair/chat.
+    if handle_messaging_command(raw.strip(), detected_lang=active_lang):
+        return
+
     # Direct translation requests (English / Hinglish / Devanagari) via Gemini.
     if handle_translation_request(raw_low):
         return
 
-    # Lazy-loaded desktop automation (including Skydive Vision/UIA multi-step),
-    # coder relay, and cloud job handlers run before Hindi substring rewriting.
+    # Spoken inline / follow-up self-correction ("open Word, sorry Chrome", "Word nahi, WhatsApp kholo")
+    if not _repaired:
+        import intent_repair
+        corrected, old_frag, new_frag = intent_repair.apply_self_correction(raw, recent_turns=_recent_turns)
+        if old_frag and new_frag and corrected.lower() != raw_low:
+            log("CORRECTED", f"'{old_frag}' -> '{new_frag}'")
+            raw = corrected
+            raw_low = corrected.strip().lower()
+            _record_turn(user_text=raw)
+
+    # Fast 0ms local clipped/fragment repair (e.g. "open what", "open insta", "battery hel", "usko band karo")
+    if not _repaired:
+        import intent_repair
+        local_fix = intent_repair.fast_repair_command(
+            raw_low,
+            recent_turns=_recent_turns,
+            memory_context=_memory.get_recent_context_dict(),
+        )
+        if local_fix and local_fix.get("repaired_text") and local_fix["repaired_text"].lower() != raw_low:
+            log("INFO", f"Fast intent repair: '{raw_low}' -> '{local_fix['repaired_text']}' ({local_fix['intent']})")
+            handle_command(local_fix["repaired_text"], detected_lang=active_lang, _repaired=True)
+            return
+
+    # Instant local Media & Volume commands (EN / Hindi / Hinglish) BEFORE open/close/tab/chat routing.
     raw_clean = raw.strip()
+    if handle_instant_media_volume(raw_clean, detected_lang=active_lang):
+        return
+
+    # Verified Windows system controls (brightness, WinRT Bluetooth, BT disconnect, time/date, Settings).
+    if handle_system_control_command(raw_clean, detected_lang=active_lang):
+        return
+
+    # Lazy-loaded narrated message check, desktop automation,
+    # coder relay, cloud job, ecosystem sync, and web intel handlers.
+    if handle_narrated_message_check(raw_clean, detected_lang=active_lang):
+        return
+    if handle_watcher_command(raw_clean, detected_lang=active_lang):
+        return
+    if handle_system_admin_command(raw_clean, detected_lang=active_lang):
+        return
+    if handle_file_explorer_command(raw_clean, detected_lang=active_lang):
+        return
     if handle_desktop_automation(raw_clean, detected_lang=active_lang):
         return
     if handle_notification_recall(raw_clean, detected_lang=active_lang):
@@ -1830,6 +2709,10 @@ def handle_command(raw: str, detected_lang: str | None = None):
     if handle_relay_command(raw_clean):
         return
     if handle_cloud_command(raw_clean):
+        return
+    if handle_ecosystem_command(raw_clean, detected_lang=active_lang):
+        return
+    if handle_web_intel_command(raw_clean, detected_lang=active_lang, recent_turns=_recent_turns):
         return
 
     cmd = translate_hindi(raw_low)
@@ -1934,7 +2817,9 @@ def handle_command(raw: str, detected_lang: str | None = None):
                 return
             for noise in ["please","now","quickly","website","browser"]:
                 after = after.replace(noise,"").strip()
-            smart_open_app(after, prefer_mode); return
+            if smart_open_app(after, prefer_mode, speak_unresolved=_repaired):
+                return
+            break
 
     # App close
     for cw in ["close","exit","quit","kill"]:
@@ -1959,6 +2844,15 @@ def handle_command(raw: str, detected_lang: str | None = None):
                     _run_silent(f'taskkill /F /IM "{proc}" /T', shell=True, capture_output=True)
                 speak("Closed all applications."); return
             smart_close_app(after); return
+    m_suffix_close = re.match(
+        r"^(.+?)\s+(?:ko\s+)?(?:close|exit|quit|kill|band)(?:\s+(?:kar(?:o|do)?|kro|do|karna))?$",
+        cmd,
+    )
+    if m_suffix_close:
+        target = m_suffix_close.group(1).strip()
+        if target:
+            smart_close_app(target)
+            return
 
     # Direct browser apps
     DIRECT_BROWSER_APPS = {
@@ -2219,14 +3113,18 @@ def handle_command(raw: str, detected_lang: str | None = None):
 
     # Thanks (before greetings so 'thank you very much' never matches a greeting)
     if is_thanks_command(cmd) or is_thanks_command(raw_low):
+        _memory.update_current_turn(route="thanks")
+        _sync_recent_turns()
         if is_hinglish_mode(active_lang):
-            speak(random.choice(["Koi baat nahi boss!", "Always welcome Ariyan!"]))
+            speak(random.choice(["Koi baat nahi Ariyan!", "Aapka hamesha swagat hai Ariyan!"]))
         else:
             speak(random.choice(["You're welcome!", "Anytime!"]))
         return
 
     # Greetings — strict whole-phrase regex, never substring matching
     if is_greeting_command(cmd) or is_greeting_command(raw_low):
+        _memory.update_current_turn(route="greeting")
+        _sync_recent_turns()
         if is_hinglish_mode(active_lang):
             speak(get_greeting_response(active_lang))
             return
@@ -2267,29 +3165,98 @@ def handle_command(raw: str, detected_lang: str | None = None):
     ans = get_quick_answer(cmd)
     if ans: speak(ans, mode="answer"); return
 
-    # If the text falls through all commands above, route to Gemini or Skydive
+    def _finish_chat_reply(chat_reply: str | None) -> None:
+        _memory.update_current_turn(route="chat")
+        _sync_recent_turns()
+        tts_txt = getattr(_gemini_brain, "last_speech_text", None) if is_hinglish_mode(active_lang) else None
+        sugg_action = getattr(_gemini_brain, "last_suggested_action", None)
+        if tts_txt:
+            try:
+                speak(chat_reply, mode="answer", tts_text=tts_txt)
+            except TypeError:
+                speak(chat_reply, mode="answer")
+        else:
+            speak(chat_reply, mode="answer")
+        if isinstance(sugg_action, dict) and sugg_action.get("type"):
+            _memory.set_pending_slot({"type": "suggested_action", "action": sugg_action})
+            _memory.set_pending_action(sugg_action, ttl_seconds=10.0)
+            log("INFO", f"Stored pending suggested_action={sugg_action}")
+        elif chat_reply and chat_reply.strip().endswith("?"):
+            _last_ai_question["question"] = chat_reply
+            push_context("gemini_followup", handle_gemini_question_response, timeout_secs=15)
+            log("INFO", "Insane asked a question — context pushed for auto-reply")
+
+    # Contextual Gemini intent repair fallback for clipped/mixed/ambiguous commands
+    if not _repaired and not raw.strip().endswith("?"):
+        import intent_repair
+        repair = intent_repair.repair_with_gemini(
+            raw.strip(),
+            lang=active_lang,
+            recent_turns=_recent_turns,
+            gemini_brain=_gemini_brain,
+            memory_context=_memory.get_recent_context_dict(),
+            memory_summary=_memory.format_for_llm(max_chars=800),
+        )
+        if repair:
+            conf = float(repair.get("confidence", 0.0))
+            repaired_text = str(repair.get("repaired_text") or "").strip()
+            intent = str(repair.get("intent") or "").lower()
+            if conf >= 0.72 and repaired_text:
+                if intent == "chat":
+                    reply = ask_gemini(repaired_text, lang=active_lang)
+                    if reply:
+                        _finish_chat_reply(reply)
+                        return
+                elif repaired_text.lower() != raw_low:
+                    log("INFO", f"Gemini repair ({conf:.2f}, {intent}): '{raw_low}' -> '{repaired_text}'")
+                    handle_command(repaired_text, detected_lang=active_lang, _repaired=True)
+                    return
+            elif intent != "chat" and conf < 0.72 and repair.get("clarify_speech"):
+                _memory.update_current_turn(route="clarify")
+                _sync_recent_turns()
+                speak(repair["clarify_speech"], mode="warning")
+                return
+
+    # Route multi-turn conversational sentences (e.g. "Thand lag rahi hai.", "Aur tum?")
+    # to Insane AI with full ConversationMemory instead of dropping them as rambling.
     words = cmd.split()
     valid_starters = ["who","what","how","why","when","where","can","will","do","does","is","are","should","could","would","please","tell","say","explain","search"]
-    is_valid_question = any(cmd.startswith(q) for q in valid_starters)
-    
-    if len(words) <= 2 and not is_valid_question:
-        say_localized("I didn't quite catch that.", "Mujhe theek se samajh nahi aaya, dubara bolo.", mode="warning", lang=active_lang)
-        return
-        
-    if not is_valid_question and not any(w in cmd for w in ["insane","coach","assistant","help"]):
-        log("INFO", f"Filtered rambling text from Gemini: {cmd}")
+    is_valid_question = any(cmd.startswith(q) for q in valid_starters) or cmd.strip().endswith("?")
+
+    if len(words) <= 1 and not is_valid_question:
+        import intent_repair
+        speak(intent_repair.default_clarify_speech(active_lang), mode="warning")
         return
 
-    reply = ask_gemini(cmd, lang=active_lang)
+    reply = ask_gemini(raw.strip() if is_hinglish_mode(active_lang) else cmd, lang=active_lang)
     if reply:
-        speak(reply, mode="answer")
-        # Detect if Coach AI asked a follow-up question
-        if reply.strip().endswith("?"):
-            _last_ai_question["question"] = reply
-            push_context("gemini_followup", handle_gemini_question_response, timeout_secs=15)
-            log("INFO", "Coach AI asked a question — context pushed for auto-reply")
+        _finish_chat_reply(reply)
     else:
-        speak(random.choice(NOT_UNDERSTOOD))
+        _memory.update_current_turn(route="error", meta={"error": "No Gemini response", "failed_cmd": raw.strip()})
+        _sync_recent_turns()
+        import intent_repair
+        speak(intent_repair.default_clarify_speech(active_lang), mode="warning")
+
+def handle_command(raw: str, detected_lang: str | None = None, _repaired: bool = False):
+    """Trace-wrapped command entrypoint (one trace turn per user utterance)."""
+    global _trace_capture_turn
+    if _repaired:
+        return _handle_command_impl(raw, detected_lang=detected_lang, _repaired=True)
+    if not _trace_capture_turn:
+        trace_logger.new_turn()
+    _trace_capture_turn = False
+    cmd_preview = re.sub(r"\s+", " ", str(raw or "").strip())[:90]
+    trace_logger.trace("ROUTE", f"input={cmd_preview!r} lang={detected_lang or _current_lang}")
+    trace_logger.trace("EXEC_START", f"cmd={cmd_preview!r}")
+    ok = False
+    try:
+        result = _handle_command_impl(raw, detected_lang=detected_lang, _repaired=_repaired)
+        ok = True
+        return result
+    finally:
+        trace_logger.trace("EXEC_END", f"ok={ok}")
+        trace_logger.trace("TURN_DONE", f"lang={detected_lang or _current_lang}")
+
 
 # ========= WAKE WORD DETECTION =========
 # Phonetic aliases live in stt_engine (English / Hinglish / Devanagari):
@@ -2327,6 +3294,8 @@ def ensure_notch_running(
     popen_fn=None,
 ) -> bool:
     """Spawn INSANE-Notch.exe detached if enabled and not already running."""
+    if os.getenv("INSANE_LAUNCHER_MANAGED", "").strip() == "1":
+        return False
     if not INSANE_BRIDGE_ENABLED or not _env_bool("AUTO_LAUNCH_NOTCH", True):
         return False
     target = (notch_path or os.getenv("NOTCH_EXE_PATH", "") or DEFAULT_NOTCH_EXE_PATH).strip().strip('"')
@@ -2362,14 +3331,29 @@ def startup_greeting():
     greet = ("Good morning" if hour < 12 else
              "Good afternoon" if hour < 17 else
              "Good evening" if hour < 21 else "Good night")
-    bat = psutil.sensors_battery()
     bat_info = ""
-    if bat:
-        if not bat.power_plugged and bat.percent < 30:
-            bat_info = f" Battery at {int(bat.percent)} percent. Please connect charger."
-        elif bat.power_plugged:
-            bat_info = f" Battery at {int(bat.percent)} percent and charging."
-    speak(f"{greet} Ariyan! Your Coach is ready and at your service.{bat_info} Say insane plus command, or greet me anytime.")
+    try:
+        import ecosystem_sync
+        diag = ecosystem_sync.read_battery_diagnostics()
+        if diag.get("has_battery") and diag.get("charge_percent") is not None:
+            pct = int(round(float(diag["charge_percent"])))
+            pstate = diag.get("power_state")
+            if pstate == "critical" or (not diag.get("ac_online") and pct < 30):
+                bat_info = f" Battery at {pct} percent, please connect charger."
+            elif pstate == "ac_bypass":
+                bat_info = f" Battery at {pct} percent on AC bypass power."
+            elif pstate == "charging":
+                bat_info = f" Battery at {pct} percent and charging."
+            else:
+                bat_info = f" Battery at {pct} percent."
+    except Exception:
+        bat = psutil.sensors_battery()
+        if bat:
+            if not bat.power_plugged and bat.percent < 30:
+                bat_info = f" Battery at {int(bat.percent)} percent, please connect charger."
+            elif bat.power_plugged:
+                bat_info = f" Battery at {int(bat.percent)} percent on AC power."
+    speak(f"{greet} Ariyan! Insane is ready and at your service.{bat_info} Say insane plus command, or greet me anytime.")
 
 # startup_greeting is launched from __main__ so importing this module has no audio side effects.
 
@@ -2398,8 +3382,34 @@ def assistant_main_loop():
             log("HEARD", f"You said: '{text}'")
             has_wake = detect_wake_word(text)
             core = extract_core_command(text) if has_wake else text
+            try:
+                trace_logger.trace("STT", f"heard={str(text)[:80]!r} wake={has_wake}")
+            except Exception:
+                pass
             if has_wake:
                 _bridge_set_state("ready", speaker="none", audio_level=0.0, status_text="")
+
+            # Post-STT Playback Chatter Guard (active speaker + wake-bypass):
+            # execute if wake-addressed or recognized command; silently ignore background lyrics/chatter.
+            if (
+                _last_capture_meta.get("max_spk", 0.0) >= 0.04
+                and not wake_word_required
+                and not waiting_for_reply
+                and not has_pending_context()
+                and _memory.get_pending_slot() is None
+            ):
+                import audio_guard
+                chatter = audio_guard.classify_playback_chatter(
+                    core,
+                    speaker_active=True,
+                    wake_word_required=bool(wake_word_required),
+                    has_wake_word=bool(has_wake),
+                    is_command_intent=is_local_command_intent(core),
+                )
+                if chatter.get("ignore"):
+                    log("ECHO_GUARD", f"Ignored background media chatter: '{core}'")
+                    _bridge_set_state("idle", speaker="none", audio_level=0.0, status_text="")
+                    continue
 
             if not silent_mode and handle_sleep_wake(core):
                 time.sleep(1); _bridge_set_state("idle"); continue
@@ -2422,6 +3432,27 @@ def assistant_main_loop():
                 continue
 
             auto_ok = False
+            core_norm = _norm_intent_text(core)
+            auto_followup = _env_bool("AUTO_FOLLOWUP_OPEN_MIC", False)
+            pending_reply_fresh = False
+            try:
+                pending_reply_fresh = (
+                    _memory.has_recent_pending_reply(10.0)
+                    and len(core.split()) <= 10
+                ) or bool(pending_action)
+            except Exception:
+                pending_reply_fresh = bool(pending_action)
+            busy_task = bool(is_desktop_automation_active())
+            emergency_stop = busy_task and (
+                core_norm in {
+                    "stop", "stop it", "stop now", "cancel", "abort", "ruko", "ruk jao",
+                    "rok do", "ruko ruko", "bas", "band karo", "stop karo", "cancel karo",
+                    "roko", "ruko karo",
+                }
+                or core_norm.startswith("stop ")
+                or core_norm.startswith("ruko")
+                or core_norm.startswith("cancel")
+            )
 
             if has_wake:
                 auto_ok = True
@@ -2430,20 +3461,27 @@ def assistant_main_loop():
                     wake_word_use_count += 1
                     if wake_word_use_count >= 3:
                         free_commands_left = 6; wake_word_use_count = 0
-                        speak("Credits loaded. Six commands without saying insane.")
                     full_cmd = listen_for_command()
                     if full_cmd: handle_command(full_cmd)
                     _bridge_set_state("idle")
                     continue
                 beep_wake_confirm()
+                if has_pending_context():
+                    pop_context()
             else:
                 if not wake_word_required:
                     auto_ok = True
                     log("INFO", f"Wake-bypass (Ctrl+Shift+M): '{core}'")
-                elif waiting_for_reply:
+                elif emergency_stop:
                     auto_ok = True
-                    log("INFO", f"Auto-pass (waiting_for_reply): '{core}'")
-                elif has_pending_context():
+                    log("INFO", f"Emergency stop while task runs: '{core}'")
+                elif pending_reply_fresh:
+                    auto_ok = True
+                    log("INFO", f"Short-reply bypass (pending 10s TTL): '{core}'")
+                elif waiting_for_reply and auto_followup:
+                    auto_ok = True
+                    log("INFO", f"Auto-pass (waiting_for_reply, AUTO_FOLLOWUP_OPEN_MIC=true): '{core}'")
+                elif has_pending_context() and auto_followup and not is_local_command_intent(core):
                     auto_ok = True
                     log("INFO", f"Auto-pass (pending context): '{core}'")
                     ctx = pop_context()
@@ -2459,22 +3497,35 @@ def assistant_main_loop():
                             set_error_state(str(ctx_e))
                     time.sleep(1.5); _bridge_set_state("idle")
                     continue
+                elif is_auto_pass(core):
+                    auto_ok = True
+                    log("INFO", f"Auto-pass (narrow): '{core}'")
                 else:
-                    auto_ok = is_auto_pass(core)
-                    if auto_ok:
-                        log("INFO", f"Auto-pass: '{core}'")
-                    elif free_commands_left > 0:
-                        free_commands_left -= 1
-                        auto_ok = True
-                        log("INFO", f"Free command used ({free_commands_left} left): '{core}'")
-                    else:
-                        if len(text.split()) >= 3:
-                            log("INFO", f"Ignored (no wake word): '{core}'")
-                        time.sleep(0.5); _bridge_set_state("idle")
-                        continue
+                    if len(text.split()) >= 3:
+                        log("INFO", f"Ignored (no wake word): '{core}'")
+                    try:
+                        trace_logger.trace("GATE", f"rejected_no_wake={str(core)[:70]!r}")
+                    except Exception:
+                        pass
+                    time.sleep(0.5); _bridge_set_state("idle")
+                    continue
 
             if not auto_ok:
                 continue
+
+            # Explicit local/action command always beats a pending follow-up context.
+            if has_pending_context() and is_local_command_intent(core):
+                pop_context()
+
+            if has_wake or auto_ok:
+                try:
+                    trace_logger.trace(
+                        "GATE",
+                        f"pass wake={has_wake} hotkey={not wake_word_required} "
+                        f"pending={pending_reply_fresh} emergency={emergency_stop}",
+                    )
+                except Exception:
+                    pass
 
             if core: handle_command(core, detected_lang=_current_lang)
             else: say_localized("Yes? What should I do?", "Haan bolo, kya karna hai?")

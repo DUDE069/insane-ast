@@ -17,8 +17,11 @@ import psutil
 import pygetwindow as gw
 
 import actions
+import trace_logger
 
 _active_timers: list[threading.Thread] = []
+_active_timer_labels: dict[int, dict[str, Any]] = {}
+_timer_meta_lock = threading.Lock()
 _scheduled_shutdown_timer: threading.Timer | None = None
 _scheduled_restart_timer: threading.Timer | None = None
 _volume_widget_timer: threading.Timer | None = None
@@ -72,7 +75,10 @@ def control_wifi(turn_on: bool) -> None:
         shell=True, capture_output=True, text=True,
     )
     if r.returncode == 0:
-        ai.speak(f"WiFi turned {'on' if turn_on else 'off'}.")
+        if getattr(ai, "is_hinglish_mode", lambda: False)():
+            ai.speak("WiFi on kar diya hai." if turn_on else "WiFi band kar diya hai.")
+        else:
+            ai.speak(f"WiFi turned {'on' if turn_on else 'off'}.")
         return
     ps_cmd = (
         "Enable-NetAdapter -Name 'Wi-Fi' -Confirm:$false" if turn_on
@@ -84,28 +90,26 @@ def control_wifi(turn_on: bool) -> None:
         capture_output=True, text=True,
     )
     if result.returncode == 0:
-        ai.speak(f"WiFi turned {'on' if turn_on else 'off'}.")
+        if getattr(ai, "is_hinglish_mode", lambda: False)():
+            ai.speak("WiFi on kar diya hai." if turn_on else "WiFi band kar diya hai.")
+        else:
+            ai.speak(f"WiFi turned {'on' if turn_on else 'off'}.")
     else:
-        ai.speak("Could not change WiFi. Make sure you are running as administrator.", mode="warning")
+        if getattr(ai, "is_hinglish_mode", lambda: False)():
+            ai.speak("WiFi change nahi ho paaya, shayad admin permission chahiye.", mode="warning")
+        else:
+            ai.speak("Could not change WiFi. Make sure you are running as administrator.", mode="warning")
         ai.log("WARN", f"WiFi error: {(result.stderr or '').strip()}")
 
 
 def control_bluetooth(turn_on: bool) -> None:
     ai = _ai()
     ai.beep_working(1)
-    state_word = "on" if turn_on else "off"
-    ai.log("ACTION", f"Bluetooth {state_word}")
-    try:
-        if turn_on:
-            ps_cmd = "Get-PnpDevice -Class Bluetooth -ErrorAction SilentlyContinue | Enable-PnpDevice -Confirm:$false -ErrorAction SilentlyContinue"
-        else:
-            ps_cmd = "Get-PnpDevice -Class Bluetooth -ErrorAction SilentlyContinue | Disable-PnpDevice -Confirm:$false -ErrorAction SilentlyContinue"
-        ai._run_silent(["powershell", "-WindowStyle", "Hidden", "-Command", ps_cmd],
-                       capture_output=True, text=True, timeout=8)
-        ai.speak(f"Bluetooth turned {state_word}.")
-    except Exception as e:
-        ai.log("ERROR", f"BT PnPUtil method failed: {e}")
-        ai.speak("Could not toggle Bluetooth. Please do it manually from the taskbar.", mode="warning")
+    lang = getattr(ai, "_current_lang", "en")
+    ai.log("ACTION", f"Bluetooth {'on' if turn_on else 'off'} (WinRT)")
+    from system_controls import set_bluetooth_radio
+    res = set_bluetooth_radio(turn_on, lang=lang)
+    _speak_dual(ai, res["speech"], mode="normal" if res.get("ok") else "warning", tts_text=res.get("tts_text"))
 
 
 def control_airplane_mode(turn_on: bool) -> None:
@@ -185,7 +189,10 @@ def set_brightness(percent: int) -> None:
     ai.log("ACTION", f"Brightness -> {clamped}%")
     res = actions.set_brightness_level(clamped)
     if res.get("ok"):
-        ai.speak(f"Brightness set to {res['level']} percent.")
+        if getattr(ai, "is_hinglish_mode", lambda: False)():
+            ai.speak(f"Brightness {res['level']} percent pe set kar di hai.")
+        else:
+            ai.speak(f"Brightness set to {res['level']} percent.")
     else:
         ai.speak(res.get("reason") or "Brightness control is not supported on this display.", mode="warning")
 
@@ -195,8 +202,12 @@ def adjust_brightness(delta: int) -> None:
     ai.beep_working(1)
     res = actions.change_brightness(delta)
     if res.get("ok"):
-        direction = "increased" if delta >= 0 else "decreased"
-        ai.speak(f"Brightness {direction} to {res['level']} percent.")
+        if getattr(ai, "is_hinglish_mode", lambda: False)():
+            word = "badha kar" if delta >= 0 else "kam karke"
+            ai.speak(f"Brightness {word} {res['level']} percent kar di hai.")
+        else:
+            direction = "increased" if delta >= 0 else "decreased"
+            ai.speak(f"Brightness {direction} to {res['level']} percent.")
     else:
         ai.speak(res.get("reason") or "Brightness control is not supported on this display.", mode="warning")
 
@@ -313,19 +324,33 @@ def maximize_active_window() -> None:
     actions.maximize_active_window()
 
 
-def media_action(action: str) -> None:
+def media_action(action: str, *, prefer_video: bool = False) -> None:
     ai = _ai()
-    ai.log("ACTION", f"Media: {action}")
+    ai.log("ACTION", f"Media: {action} (prefer_video={prefer_video})")
     ai.beep_working(1)
-    msgs = {"play": "Playing.", "pause": "Paused.", "next": "Next track.",
-            "previous": "Previous track.", "stop": "Stopped."}
-    if action in ("play", "pause", "playpause"):
-        res = actions.toggle_active_media(action)
+    is_hi = getattr(ai, "is_hinglish_mode", lambda: False)()
+    msgs_en = {
+        "play": "Playing.",
+        "pause": "Paused.",
+        "next": "Next track." if not prefer_video else "Next video.",
+        "previous": "Previous track." if not prefer_video else "Previous video.",
+        "stop": "Stopped.",
+    }
+    msgs_hi = {
+        "play": "Media chala diya hai.",
+        "pause": "Media pause kar diya hai.",
+        "next": "Agla gaana chala raha hoon." if not prefer_video else "Agla video chala raha hoon.",
+        "previous": "Pichla gaana chala raha hoon." if not prefer_video else "Pichla video chala raha hoon.",
+        "stop": "Media band kar diya hai.",
+    }
+    if action in ("play", "pause", "playpause", "next", "previous"):
+        res = actions.toggle_active_media(action, prefer_video=prefer_video)
         if not res.get("ok"):
             actions.send_media_key(action)
     else:
         actions.send_media_key(action)
-    ai.speak(msgs.get(action, "Done."))
+    msg = (msgs_hi if is_hi else msgs_en).get(action, "Done.")
+    ai.speak(msg)
 
 
 def handle_active_media_toggle(action: str = "playpause") -> bool:
@@ -348,16 +373,21 @@ def handle_active_media_toggle(action: str = "playpause") -> bool:
 def set_timer(seconds: int, label: str = "Timer") -> None:
     ai = _ai()
     is_hi = getattr(ai, "is_hinglish_mode", lambda: False)()
+    tid_key = int(time.monotonic_ns())
 
     def _countdown():
         remaining = int(seconds)
         ai.log("ACTION", f"Timer: {label} {seconds}s")
         try:
             while remaining > 0:
+                with _timer_meta_lock:
+                    _active_timer_labels[tid_key] = {"kind": "timer", "label": label, "remaining_sec": remaining}
                 _set_widget("timer", {"remaining_sec": remaining, "label": label})
                 time.sleep(1)
                 remaining -= 1
         finally:
+            with _timer_meta_lock:
+                _active_timer_labels.pop(tid_key, None)
             _set_widget("timer", None)
         ai.log("ACTION", f"Timer done: {label}")
         ai.speak(f"{label} poora ho gaya hai!" if is_hi else f"{label} is done!", mode="warning")
@@ -375,6 +405,14 @@ def set_timer(seconds: int, label: str = "Timer") -> None:
     t = threading.Thread(target=_countdown, daemon=True)
     t.start()
     _active_timers.append(t)
+
+
+def get_active_timers_alarms_summary() -> dict[str, Any]:
+    """Return active timers count and scheduled alarm target times."""
+    with _timer_meta_lock:
+        timers = [v for v in _active_timer_labels.values() if v.get("kind") == "timer"]
+        alarms = [v.get("target_time") for v in _active_timer_labels.values() if v.get("kind") == "alarm" and v.get("target_time")]
+    return {"timers": len(timers), "alarms": alarms}
 
 
 def parse_alarm_time(text: str):
@@ -427,9 +465,13 @@ def set_alarm(cmd: str) -> bool:
     if not secs or not target_str:
         return False
 
+    alarm_key = int(time.monotonic_ns())
+
     def _alarm_worker():
         remaining = int(secs)
         ai.log("ACTION", f"Alarm set for {target_str} ({remaining}s)")
+        with _timer_meta_lock:
+            _active_timer_labels[alarm_key] = {"kind": "alarm", "label": label, "target_time": target_str}
         _set_widget("alarm", {"target_time": target_str, "label": label})
         try:
             while remaining > 0:
@@ -437,9 +479,14 @@ def set_alarm(cmd: str) -> bool:
                 time.sleep(step)
                 remaining -= step
         finally:
+            with _timer_meta_lock:
+                _active_timer_labels.pop(alarm_key, None)
             _set_widget("alarm", None)
         ai.log("ACTION", f"Alarm triggered: {target_str}")
-        ai.speak(f"Alarm! It is {target_str}.", mode="warning")
+        if getattr(ai, "is_hinglish_mode", lambda: False)():
+            ai.speak(f"Alarm! Abhi {target_str} baj gaye hain.", mode="warning")
+        else:
+            ai.speak(f"Alarm! It is {target_str}.", mode="warning")
         try:
             import winsound
             for _ in range(3):
@@ -452,7 +499,10 @@ def set_alarm(cmd: str) -> bool:
     t = threading.Thread(target=_alarm_worker, daemon=True)
     t.start()
     _active_timers.append(t)
-    ai.speak(f"Alarm set for {target_str}.")
+    if getattr(ai, "is_hinglish_mode", lambda: False)():
+        ai.speak(f"{target_str} ka alarm set ho gaya hai.")
+    else:
+        ai.speak(f"Alarm set for {target_str}.")
     return True
 
 
@@ -643,31 +693,280 @@ if (Test-Path $path) {{
         ai.speak("Could not toggle night light. Open Display Settings and toggle it manually.", mode="warning")
 
 
-def get_latest_news() -> None:
+def _speak_dual(ai_mod: Any, text: str, mode: str = "normal", tts_text: str | None = None) -> None:
+    if tts_text is not None:
+        try:
+            ai_mod.speak(text, mode=mode, tts_text=tts_text)
+            return
+        except TypeError:
+            pass
+    ai_mod.speak(text, mode=mode)
+
+
+def get_latest_news(topic: str = "", detected_lang: str | None = None) -> None:
     ai = _ai()
-    ai.speak("Fetching latest news...")
+    lang = detected_lang or getattr(ai, "_current_lang", "en")
+    from web_intel import answer_news
+
+    def _notch(status: str) -> None:
+        ai._bridge_set_state("thinking", speaker="none", audio_level=0.0, status_text=status[:24])
+
+    res = answer_news(
+        topic=topic,
+        lang=lang,
+        gemini_brain=getattr(ai, "_gemini_brain", None),
+        notch_cb=_notch,
+    )
+    _speak_dual(
+        ai,
+        res.get("speech") or "Could not fetch news.",
+        mode="answer" if res.get("ok") else "warning",
+        tts_text=res.get("tts_text"),
+    )
+
+
+# ========= LAZY WEB INTEL & ECOSYSTEM SYNC HANDLERS =========
+
+def _update_mem(ai: Any, *, route: str, meta: dict[str, Any] | None = None) -> None:
+    mem = getattr(ai, "_memory", None)
+    if mem is not None and hasattr(mem, "update_current_turn"):
+        try:
+            mem.update_current_turn(route=route, meta=meta)
+        except Exception:
+            pass
+
+
+def handle_web_intel_command(
+    raw_cmd: str,
+    detected_lang: str | None = None,
+    recent_turns: list[dict[str, str]] | None = None,
+) -> bool:
+    """Lazy-wired handler for meanings, live Google News RSS, weather, and spoken search."""
+    from web_intel import (
+        answer_meaning,
+        answer_news,
+        answer_news_followup,
+        answer_search,
+        answer_weather,
+        parse_web_intent,
+    )
+
+    parsed = parse_web_intent(raw_cmd)
+    if not parsed:
+        return False
+
+    ai = _ai()
+    lang = detected_lang or getattr(ai, "_current_lang", "en")
+    brain = getattr(ai, "_gemini_brain", None)
+    kind = parsed["kind"]
+    query = parsed.get("query") or ""
+    explicit_browser = parsed.get("browser")
+    trace_logger.trace(
+        "ROUTE",
+        f"web_intel:{kind} query={str(query)[:60]!r} browser={explicit_browser or '-'}",
+    )
+
+    if explicit_browser:
+        if kind == "weather":
+            env_city = os.getenv("WEATHER_CITY", "").strip().strip('"').strip("'")
+            target_loc = query or env_city or "today"
+            browser_q = f"temperature of {target_loc}"
+        elif kind == "meaning":
+            browser_q = f"meaning of {query}"
+        elif kind == "news":
+            browser_q = f"{query} news".strip() or "latest news"
+        else:
+            browser_q = query
+        try:
+            ai.search_in_browser(browser_q, explicit_browser, speak_confirmation=(kind == "news"))
+        except TypeError:
+            ai.search_in_browser(browser_q, explicit_browser)
+        if kind == "news":
+            _update_mem(ai, route="web_news_browser", meta={"query": browser_q, "browser": explicit_browser})
+            return True
+
+    def _notch(status: str) -> None:
+        ai._bridge_set_state("thinking", speaker="none", audio_level=0.0, status_text=status[:24])
+
     try:
-        import requests
-        r = requests.get("https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en", timeout=5)
-        if r.status_code != 200:
-            ai.speak("Could not reach news service.", mode="warning")
-            return
-        headlines = []
-        for part in r.text.split("<title>")[2:12]:
-            if "</title>" in part:
-                headlines.append(
-                    part.split("</title>")[0].replace("&apos;", "'").replace("&quot;", '"').strip()
-                )
-        if not headlines:
-            ai.speak("No headlines found.", mode="warning")
-            return
-        ai.speak("Here are today's top headlines.", mode="answer")
-        for h in headlines[:5]:
-            ai.speak(h, mode="answer")
-            time.sleep(0.3)
-        ai.speak("That is the latest news.")
-    except Exception:
-        ai.speak("Could not fetch news.", mode="warning")
+        if kind == "meaning":
+            res = answer_meaning(query, lang=lang, recent_turns=recent_turns, gemini_brain=brain, notch_cb=_notch)
+        elif kind == "news_followup":
+            res = answer_news_followup(
+                query=query,
+                lang=lang,
+                filter_topic=parsed.get("filter_topic") or "technology",
+                gemini_brain=brain,
+            )
+        elif kind == "news":
+            res = answer_news(
+                topic=query,
+                lang=lang,
+                gemini_brain=brain,
+                notch_cb=_notch,
+                filter_topic=parsed.get("filter_topic") or "",
+            )
+        elif kind == "weather":
+            res = answer_weather(query=query, lang=lang, notch_cb=_notch)
+        else:
+            res = answer_search(query, lang=lang, recent_turns=recent_turns, gemini_brain=brain, notch_cb=_notch)
+    finally:
+        ai._bridge_set_state("idle", speaker="none", audio_level=0.0, status_text="")
+
+    ai.log("ACTION", f"web_intel[{kind}] query={query!r} ok={res.get('ok')}")
+    hl_titles = [
+        it.get("title", "")
+        for it in (res.get("headlines") or [])
+        if isinstance(it, dict) and it.get("title")
+    ]
+    _update_mem(
+        ai,
+        route=kind,
+        meta={"query": query, **({"headlines": hl_titles} if hl_titles else {})},
+    )
+    if kind == "news" and hl_titles and hasattr(ai, "_record_turn"):
+        try:
+            ai._record_turn(assistant_text=f"Headlines ({query or 'top'}): {'; '.join(hl_titles)}")
+        except Exception:
+            pass
+    _speak_dual(ai, res["speech"], mode="answer" if res.get("ok") else "warning", tts_text=res.get("tts_text"))
+    return True
+
+
+_NOTES_READ_RE = re.compile(
+    r"\b(?:"
+    r"aaj\s+ke\s+tasks?|mere\s+tasks?|kya\s+pending\s+hai|pending\s+tasks?|"
+    r"mere\s+notes\s*(?:padho|batao|sunao|dikhao)?|notes\s+(?:padho|batao|sunao)|"
+    r"read\s+(?:my\s+)?notes|what(?:'s|\s+is)\s+pending|today(?:'s)?\s+tasks?|"
+    r"my\s+notes|my\s+tasks"
+    r")\b",
+    re.IGNORECASE,
+)
+_NOTES_ADD_RE = re.compile(
+    r"^(?:(?:please|insane)\s+)?(?:note\s+add\s+karo|add\s+(?:a\s+)?note|ek\s+note\s+likho|likho\s+ek\s+note|save\s+(?:a\s+)?note)\s*[:,\-]?\s*(.*)$",
+    re.IGNORECASE,
+)
+_BATTERY_HEALTH_RE = re.compile(
+    r"\b(?:"
+    r"battery\s+health(?:\s+(?:kaisi\s+hai|batao|check|kya\s+hai|status))?|"
+    r"battery\s+kitni\s+healthy\s+hai|"
+    r"battery\s+(?:status|diagnostics|wear|cycle\s*count|cycles)|"
+    r"bty\s*(?:health|status)?"
+    r")\b",
+    re.IGNORECASE,
+)
+_BRIEFING_RE = re.compile(
+    r"\b(?:"
+    r"aaj\s+ka\s+status(?:\s+aur\s+[\w\s]+)?|daily\s+briefing|morning\s+briefing|"
+    r"briefing\s*(?:do|batao|sunao)?|kya\s+chal\s+raha\s+hai|"
+    r"today(?:'s)?\s+briefing|full\s+status|date\s+time\s+battery\s+notes"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+_ECOSYSTEM_LIFECYCLE_GUARD_RE = re.compile(
+    r"\b(?:close|exit|quit|kill|band|open|launch|start|run|kholo|khol|chalu|focus|switch|minimize|maximize|checker)\b",
+    re.IGNORECASE,
+)
+
+
+def handle_ecosystem_command(raw_cmd: str, detected_lang: str | None = None) -> bool:
+    """Lazy-wired handler for INSANE-NOTES, INSANE-BTY-CHECKER, and daily briefing."""
+    text = str(raw_cmd or "").strip()
+    if not text:
+        return False
+    low = text.lower()
+    if _ECOSYSTEM_LIFECYCLE_GUARD_RE.search(low):
+        return False
+    ai = _ai()
+    lang = detected_lang or getattr(ai, "_current_lang", "en")
+    is_hi = str(lang or "").lower() in ("hi", "hinglish")
+
+    # 1. Unified daily briefing
+    if _BRIEFING_RE.search(low) or (
+        any(k in low for k in ("status", "briefing", "overview"))
+        and any(k in low for k in ("battery", "notes", "tasks", "aaj"))
+    ):
+        from ecosystem_sync import build_daily_briefing_dual
+        ai._bridge_set_state("thinking", speaker="none", audio_level=0.0, status_text="Briefing")
+        try:
+            disp, tts_txt = build_daily_briefing_dual(
+                lang=lang,
+                gemini_brain=getattr(ai, "_gemini_brain", None),
+                timers_summary=get_active_timers_alarms_summary(),
+            )
+        finally:
+            ai._bridge_set_state("idle", speaker="none", audio_level=0.0, status_text="")
+        ai.log("ACTION", "Ecosystem daily briefing delivered")
+        _update_mem(ai, route="daily_briefing")
+        _speak_dual(ai, disp, mode="answer", tts_text=tts_txt)
+        return True
+
+    # 2. INSANE-BTY-CHECKER battery health & diagnostics
+    if _BATTERY_HEALTH_RE.search(low):
+        from ecosystem_sync import format_battery_health_dual, push_battery_notch_telemetry, read_battery_diagnostics
+        detailed = any(k in low for k in ("detail", "detailed", "full", "capacity", "cycle", "mwh", "wear"))
+        ai._bridge_set_state("thinking", speaker="none", audio_level=0.0, status_text="Battery")
+        try:
+            diag = read_battery_diagnostics()
+            push_battery_notch_telemetry(diag)
+            disp, tts_txt = format_battery_health_dual(diag, lang=lang, detailed=detailed)
+        finally:
+            ai._bridge_set_state("idle", speaker="none", audio_level=0.0, status_text="")
+        ai.log("ACTION", f"Battery health query -> {diag.get('health_pct')}% ({diag.get('power_state')})")
+        _update_mem(
+            ai,
+            route="battery_health",
+            meta={"detailed": detailed, "health_pct": diag.get("health_pct"), "power_state": diag.get("power_state")},
+        )
+        _speak_dual(ai, disp, mode="answer", tts_text=tts_txt)
+        return True
+
+    # 3. INSANE-NOTES quick-add spoken note
+    m_add = _NOTES_ADD_RE.match(text)
+    if m_add:
+        content = (m_add.group(1) or "").strip()
+        if not content:
+            ai.speak("Note mein kya likhna hai, bolo." if is_hi else "What should I write in the note?")
+            return True
+        from ecosystem_sync import DEFAULT_NOTES_EXE, add_quick_note
+        res = add_quick_note(content, launch_fn=lambda p: ai._start(f'"{p}"'))
+        if res.get("ok"):
+            ai.log("ACTION", f"Added note to INSANE-NOTES: {res['note']['title']!r}")
+            _update_mem(ai, route="notes_add", meta={"note": res["note"]["title"]})
+            _speak_dual(
+                ai,
+                "Note save kar diya hai INSANE Notes mein." if is_hi else "Saved that note to INSANE Notes.",
+                tts_text="इंसेन नोट्स में नोट सेव कर दिया है।" if is_hi else None,
+            )
+        elif res.get("reason") == "app_running":
+            if DEFAULT_NOTES_EXE.is_file():
+                ai._start(f'"{DEFAULT_NOTES_EXE}"')
+            _update_mem(ai, route="notes_add", meta={"status": "focused_app"})
+            _speak_dual(
+                ai,
+                "INSANE Notes abhi khula hai, isliye data safe rakhne ke liye maine app focus kar diya hai."
+                if is_hi else "INSANE Notes is currently open, so I focused the app to avoid any sync conflict.",
+                tts_text="इंसेन नोट्स अभी खुला है, इसलिए डेटा सेफ रखने के लिए मैंने ऐप ओपन कर दिया है।" if is_hi else None,
+            )
+        else:
+            _update_mem(ai, route="error", meta={"error": str(res.get("reason") or "note save failed"), "failed_cmd": text})
+            ai.speak("Note save nahi ho paaya." if is_hi else "Could not save the note.", mode="warning")
+        return True
+
+    # 4. INSANE-NOTES read tasks / recent notes
+    if _NOTES_READ_RE.search(low) or low in ("notes", "tasks", "read my notes"):
+        from ecosystem_sync import format_notes_dual, read_notes_snapshot
+        snap = read_notes_snapshot(limit=5)
+        tasks_focus = any(w in low for w in ("task", "tasks", "pending"))
+        disp, tts_txt = format_notes_dual(snap, lang=lang, tasks_focus=tasks_focus)
+        ai.log("ACTION", f"INSANE-NOTES read (total={snap.get('total_active')}, tasks={len(snap.get('pending_tasks', []))})")
+        _update_mem(ai, route="notes_read", meta={"total_active": snap.get("total_active")})
+        _speak_dual(ai, disp, mode="answer", tts_text=tts_txt)
+        return True
+
+    return False
 
 
 # ========= LAZY DESKTOP AUTOMATION HANDLER =========
@@ -787,6 +1086,7 @@ def handle_desktop_automation(cmd: str, detected_lang: str | None = None) -> boo
     lang = detected_lang or getattr(ai, "_current_lang", "en")
     is_hi = str(lang or "").lower() in ("hinglish", "hi")
     body = cmd.strip()[len(matched_prefix):].strip() if matched_prefix else cmd.strip()
+    trace_logger.trace("ROUTE", f"desktop_automation goal={body[:60]!r}")
     if not body:
         ai.speak("Batao screen par kya automate karna hai." if is_hi else "Tell me what desktop task to automate.")
         return True
@@ -823,8 +1123,16 @@ def handle_desktop_automation(cmd: str, detected_lang: str | None = None) -> boo
             return True
         speech = str(res.get("speech") or "").strip()
         if speech:
+            if any(tok in speech.lower() for tok in ("{'error'", '{"error"', "503", "unavailable", "429", "traceback")):
+                speech = da_engine.sanitize_api_error_speech(speech, lang=lang)
+            _update_mem(
+                ai,
+                route="desktop_vision" if res.get("ok") else "error",
+                meta={"task": body, **({"error": str(res.get("reason") or speech), "failed_cmd": cmd} if not res.get("ok") else {})},
+            )
             ai.speak(speech, mode="answer" if res.get("ok") else "warning")
         else:
+            _update_mem(ai, route="desktop_vision", meta={"task": body})
             ai.speak("Kaam ho gaya." if is_hi else "Done.")
         return True
 
@@ -1089,4 +1397,432 @@ def handle_notification_recall(
         reply = format_last_notification_reply(lang=lang)
     ai.log("ACTION", f"Notification recall: {reply}")
     ai.speak(reply, mode="answer")
+    return True
+
+
+_NARRATED_MSG_CHECK_RE = re.compile(
+    r"\b(?:"
+    r"check\s+(?:my\s+)?messages?|messages?\s+check\s*(?:karo|kar\s*do)?|"
+    r"koi\s+(?:naya|naye)\s+(?:message|messages)\s*(?:aaya|aaye)?|"
+    r"check\s+whatsapp(?:\s+and\s+instagram)?|"
+    r"check\s+instagram|"
+    r"(?:naya|naye)\s+messages?\s+(?:dekho|batao|check)|"
+    r"check\s+(?:if\s+(?:there(?:'s|\s+is)\s+)?anything\s+new\s+in\s+(?:the\s+)?notifications?|notifications?)|"
+    r"anything\s+new\s+in\s+(?:the\s+)?notifications?|"
+    r"(?:naya|naye)\s+notifications?\s+(?:mein|me)\s+(?:kuch\s+)?(?:aaya|hai)|"
+    r"notifications?\s+check\s*(?:karo|kar\s*do)?|"
+    r"any\s+new\s+notifications?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _summarize_all_notifications(
+    buckets: dict[str, list[dict[str, Any]]],
+    is_hi: bool,
+    *,
+    explicit_wa: bool = False,
+    explicit_ig: bool = False,
+) -> tuple[str, str]:
+    """System-First single concise summary listing EVERY distinct unread item cleanly."""
+    ordered: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    keys_order = (
+        ["whatsapp"] if (explicit_wa and not explicit_ig)
+        else ["instagram"] if (explicit_ig and not explicit_wa)
+        else ["whatsapp", "instagram", "other"]
+    )
+    for k in keys_order:
+        for it in buckets.get(k) or []:
+            app_lbl = str(it.get("app_name") or k.title()).strip()
+            snd = str(it.get("sender") or "").strip()
+            bdy = str(it.get("body") or "").strip()
+            dedup_k = (app_lbl.lower(), snd.lower(), bdy.lower())
+            if dedup_k not in seen and (snd or bdy):
+                seen.add(dedup_k)
+                ordered.append({"app": app_lbl, "sender": snd, "body": bdy})
+
+    if not ordered:
+        if is_hi:
+            return (
+                "Aapke system notifications mein abhi koi naya message ya notification nahi hai.",
+                "आपके सिस्टम नोटिफिकेशन में अभी कोई नया मैसेज या नोटिफिकेशन नहीं है।",
+            )
+        return (
+            "You have no new messages or system notifications right now.",
+            "You have no new messages or system notifications right now.",
+        )
+
+    parts_disp: list[str] = []
+    parts_hi: list[str] = []
+    for item in ordered[:6]:
+        app = item["app"]
+        snd = item["sender"]
+        bdy = item["body"][:55]
+        if snd and bdy:
+            parts_disp.append(f"{app} pe {snd} ne bheja: {bdy}")
+            parts_hi.append(f"{app} पर {snd} का मैसेज: {bdy}")
+        elif snd or bdy:
+            txt = snd or bdy
+            parts_disp.append(f"{app} pe {txt}")
+            parts_hi.append(f"{app} पर {txt}")
+
+    if is_hi:
+        disp = f"Aapke system notifications mein {len(ordered)} naye updates hain: " + "; ".join(parts_disp) + "."
+        tts_txt = f"आपके सिस्टम नोटिफिकेशन में {len(ordered)} नए अपडेट हैं। " + "। ".join(parts_hi) + "।"
+        return disp, tts_txt
+
+    parts_en = [
+        f"on {it['app']}, {it['sender']}: {it['body'][:55]}" if (it["sender"] and it["body"])
+        else f"on {it['app']}: {(it['sender'] or it['body'])[:55]}"
+        for it in ordered[:6]
+    ]
+    disp_en = f"You have {len(ordered)} system notification updates: " + "; ".join(parts_en) + "."
+    return disp_en, disp_en
+
+
+def handle_narrated_message_check(
+    cmd: str,
+    detected_lang: str | None = None,
+    listener: Any = None,
+    db_path: Any = None,
+) -> bool:
+    """Fast System-First -> App-Second notification check reporting all distinct items."""
+    text = str(cmd or "").strip()
+    low = text.lower()
+    if not text or not _NARRATED_MSG_CHECK_RE.search(low):
+        return False
+
+    ai = _ai()
+    lang = detected_lang or getattr(ai, "_current_lang", "en")
+    is_hi = str(lang or "").lower() in ("hi", "hinglish")
+
+    # App-Second: Only inspect inside a third-party app window when explicitly requested.
+    if any(k in low for k in ("inside ", "khol ke", "kholo aur", "go to ", "pe jao", "ke andar", "chat ")):
+        _speak_dual(
+            ai,
+            "Ji Ariyan, WhatsApp khol kar chats check kar raha hoon."
+            if is_hi else "Opening the app to check your chats.",
+            tts_text="जी अरियन, व्हाट्सएप खोलकर चैट्स चेक कर रहा हूँ।" if is_hi else None,
+        )
+        return False  # fall through to handle_desktop_automation
+
+    explicit_ig = "instagram" in low or "insta" in low
+    explicit_wa = "whatsapp" in low
+
+    from notifier_triage import collect_app_notifications
+
+    _update_mem(ai, route="notifications")
+    ai._bridge_set_state("acting", speaker="none", audio_level=0.0, status_text="Notifications")
+    try:
+        buckets = collect_app_notifications(
+            listener=listener,
+            db_path=db_path,
+            include_muted_instagram=explicit_ig,
+            language=lang,
+        )
+        disp, tts_txt = _summarize_all_notifications(
+            buckets,
+            is_hi,
+            explicit_wa=explicit_wa,
+            explicit_ig=explicit_ig,
+        )
+        _speak_dual(ai, disp, mode="answer", tts_text=tts_txt)
+    finally:
+        ai._bridge_set_state("idle", speaker="none", audio_level=0.0, status_text="")
+    return True
+
+
+# ========= STRUCTURED MESSAGING SLOT-FILLING & REAL EXECUTION =========
+
+_CONFIRM_SEND_RE = re.compile(
+    r"^(?:haan|han|ha|ji|ji\s+haan|yes|yeah|yep|yup|send|send\s+it|bhej\s*do|bhejo|kar\s*do|ok|okay|sure|proceed)\b",
+    re.IGNORECASE,
+)
+_CANCEL_SEND_RE = re.compile(
+    r"^(?:nahi|na|no|cancel|mat\s+bhejo|chhodo|rehne\s+do|stop|abort)\b",
+    re.IGNORECASE,
+)
+_MSG_SEND_INTENT_RE = re.compile(
+    r"\b(?:whatsapp|message|msg)\b.*\b(?:send|bhej(?:o|na| sakte| do)?|likho|drop)\b"
+    r"|\b(?:send|bhej(?:o|na)?)\b.*\b(?:whatsapp|message|msg)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_recipient_and_body(text: str) -> tuple[str, str]:
+    raw = str(text or "").strip()
+    low = raw.lower()
+    # Pattern 1: "WhatsApp mein <Name> ko / wale chat mein ... message ..."
+    m_rec = re.search(
+        r"\b(?:whatsapp\s+(?:mein|me|par|pe)\s+)?([a-zA-Z][a-zA-Z\s]{1,24}?)\s+(?:ko|wale\s+chat\s+mein)\b",
+        raw,
+        re.IGNORECASE,
+    )
+    recipient = ""
+    if m_rec:
+        cand = m_rec.group(1).strip()
+        for noise in ("kya tum ek message send kar sakte ho whatsapp mein", "whatsapp mein", "ek", "message", "to", "send a message to"):
+            cand = re.sub(rf"\b{re.escape(noise)}\b", "", cand, flags=re.IGNORECASE).strip()
+        # Keep tail name if lead-in words survived
+        parts = [p for p in cand.split() if p.lower() not in ("kya", "tum", "aap", "ek", "message", "send", "kar", "sakte", "ho", "whatsapp", "mein", "me", "to", "on")]
+        if parts:
+            recipient = " ".join(parts[-2:]).strip().title()
+    if not recipient:
+        m_to = re.search(r"\b(?:to|for)\s+([a-zA-Z][a-zA-Z\s]{1,20}?)(?:\s+(?:on\s+whatsapp|that|saying|:)|$)", raw, re.IGNORECASE)
+        if m_to:
+            recipient = m_to.group(1).strip().title()
+
+    body = ""
+    for pat in (
+        r"\b(?:saying|that|likho|ki)\s+[:\-]?\s*(.+)$",
+        r"\bmessage\s*[:\-]\s*(.+)$",
+    ):
+        m_b = re.search(pat, raw, re.IGNORECASE)
+        if m_b and len(m_b.group(1).strip()) >= 2:
+            cand_b = m_b.group(1).strip()
+            if not re.search(r"\b(?:whatsapp|send\s+kar|bhej\s*do|wale\s+chat)\b", cand_b, re.IGNORECASE):
+                body = cand_b
+                break
+    return recipient, body
+
+
+def handle_messaging_command(
+    raw_cmd: str,
+    detected_lang: str | None = None,
+    *,
+    whatsapp_driver: Any = None,
+) -> bool:
+    """Two-turn WhatsApp messaging workflow with translation, readback, confirmation, and real execution."""
+    text = str(raw_cmd or "").strip()
+    if not text:
+        return False
+    ai = _ai()
+    mem = getattr(ai, "_memory", None)
+    slot = mem.get_pending_slot() if (mem is not None and hasattr(mem, "get_pending_slot")) else None
+    lang = detected_lang or getattr(ai, "_current_lang", "en")
+    is_hi = str(lang or "").lower() in ("hi", "hinglish")
+
+    # Stage 2 / Stage 3: Active pending WhatsApp slot
+    if isinstance(slot, dict) and slot.get("type") == "whatsapp_send":
+        low = text.lower()
+        recipient = str(slot.get("recipient") or "").strip()
+        if _CANCEL_SEND_RE.match(low):
+            mem.clear_pending_slot()
+            _speak_dual(
+                ai,
+                f"Theek hai Ariyan, {recipient} ko message bhejna cancel kar diya hai."
+                if is_hi else f"Cancelled sending the message to {recipient}.",
+            )
+            return True
+
+        step = str(slot.get("step") or "awaiting_body")
+        if step == "awaiting_confirm":
+            if _CONFIRM_SEND_RE.match(low):
+                body = str(slot.get("body") or "").strip()
+                mem.clear_pending_slot()
+                from desktop_automation import engine as da_engine
+                ai._bridge_set_state("acting", speaker="none", audio_level=0.0, status_text="WhatsApp Send")
+                try:
+                    res = da_engine.execute_whatsapp_send(
+                        recipient,
+                        body,
+                        lang=lang,
+                        driver=whatsapp_driver,
+                    )
+                finally:
+                    ai._bridge_set_state("idle", speaker="none", audio_level=0.0, status_text="")
+                if res.get("ok"):
+                    _update_mem(ai, route="whatsapp_send", meta={"recipient": recipient, "body": body})
+                    msg = res.get("speech") or (
+                        f"Ji Ariyan, {recipient} ko WhatsApp message send kar diya hai."
+                        if is_hi else f"Sent your WhatsApp message to {recipient}."
+                    )
+                    _speak_dual(ai, msg, mode="answer")
+                else:
+                    reason = str(res.get("reason") or "execution failed")
+                    _update_mem(ai, route="error", meta={"error": reason, "failed_cmd": f"send whatsapp to {recipient}"})
+                    _speak_dual(
+                        ai,
+                        f"Maaf kijiye Ariyan, {recipient} ko message nahi bhej paaya ({reason})."
+                        if is_hi else f"Sorry Ariyan, could not send the message to {recipient} ({reason}).",
+                        mode="warning",
+                    )
+                return True
+            # Treat non-confirm text while awaiting_confirm as a revised message body!
+            step = "awaiting_body"
+
+        if step == "awaiting_body":
+            wants_hindi = bool(re.search(r"\b(?:hindi|hinglish)\s+(?:mein|me)\s+(?:convert|translate|badal|likh)", low))
+            # Strip trailing instruction like "Isko Hindi mein convert karke send karo"
+            msg_src = re.sub(
+                r"\s*\b(?:isko|ise|is\s+message\s+ko)?\s*(?:hindi|hinglish|english)\s+(?:mein|me)\s+(?:convert|translate|badal)\s*(?:karke|kar\s+ke)?\s*(?:send|bhej(?:o|na| do)?)\s*(?:karo|kijiye)?[.!?]*$",
+                "",
+                text,
+                flags=re.IGNORECASE,
+            ).strip()
+            msg_src = re.sub(r"\s*\b(?:send|bhej\s*do)\s*(?:karo|kijiye)?[.!?]*$", "", msg_src, flags=re.IGNORECASE).strip()
+            if not msg_src:
+                msg_src = text
+
+            final_body = msg_src
+            if wants_hindi:
+                brain = getattr(ai, "_gemini_brain", None)
+                if brain is not None and hasattr(brain, "translate"):
+                    tr = brain.translate(msg_src, target_language="hindi")
+                    if tr:
+                        final_body = tr.strip()
+
+            mem.set_pending_slot({
+                "type": "whatsapp_send",
+                "recipient": recipient,
+                "body": final_body,
+                "step": "awaiting_confirm",
+            })
+            _update_mem(ai, route="whatsapp_confirm", meta={"recipient": recipient, "body": final_body})
+            if is_hi:
+                _speak_dual(
+                    ai,
+                    f"Ji Ariyan, {recipient} ko yeh message bhejna hai: {final_body}. Kya main send kar doon? Bhejne ke liye Haan ya Send boliye.",
+                )
+            else:
+                _speak_dual(
+                    ai,
+                    f"Ready to send to {recipient}: {final_body}. Should I send it? Say Yes or Send to confirm.",
+                )
+            return True
+
+    # Stage 1: New structured WhatsApp send request
+    if not _MSG_SEND_INTENT_RE.search(text):
+        return False
+
+    recipient, body = _extract_recipient_and_body(text)
+    if not recipient:
+        if is_hi:
+            _speak_dual(ai, "Ji Ariyan, bataiye WhatsApp par kisko message bhejna hai?")
+        else:
+            _speak_dual(ai, "Sure Ariyan, who should I send the WhatsApp message to?")
+        return True
+
+    if body:
+        if mem is not None and hasattr(mem, "set_pending_slot"):
+            mem.set_pending_slot({
+                "type": "whatsapp_send",
+                "recipient": recipient,
+                "body": body,
+                "step": "awaiting_confirm",
+            })
+        _update_mem(ai, route="whatsapp_confirm", meta={"recipient": recipient, "body": body})
+        _speak_dual(
+            ai,
+            f"Ji Ariyan, {recipient} ko yeh message bhejna hai: {body}. Kya main send kar doon? Haan ya Send boliye."
+            if is_hi else f"Send to {recipient}: {body}. Confirm with Yes or Send?",
+        )
+        return True
+
+    if mem is not None and hasattr(mem, "set_pending_slot"):
+        mem.set_pending_slot({
+            "type": "whatsapp_send",
+            "recipient": recipient,
+            "body": "",
+            "step": "awaiting_body",
+        })
+    _update_mem(ai, route="whatsapp_slot", meta={"recipient": recipient})
+    _speak_dual(
+        ai,
+        f"Ji Ariyan, bataiye {recipient} ko kya message bhejna hai?"
+        if is_hi else f"Sure Ariyan, what message should I send to {recipient}?",
+        tts_text=f"जी अरियन, बताइए {recipient} को क्या मैसेज भेजना है?" if is_hi else None,
+    )
+    return True
+
+
+# ========= LAZY SYSTEM ADMIN, FILE EXPLORER & WATCHER HANDLERS =========
+
+def handle_system_control_command(raw_cmd: str, detected_lang: str | None = None) -> bool:
+    """Lazy-wired handler for verified WMI brightness, WinRT Bluetooth, time/date, & Settings."""
+    from system_controls import execute_system_control, parse_system_control_intent
+
+    parsed = parse_system_control_intent(raw_cmd)
+    if not parsed:
+        return False
+
+    ai = _ai()
+    lang = detected_lang or getattr(ai, "_current_lang", "en")
+    ai.beep_working(1)
+    ai._bridge_set_state("acting", speaker="none", audio_level=0.0, status_text=parsed["kind"][:12])
+    try:
+        res = execute_system_control(parsed, lang=lang, confirm_fn=ai.ask_confirmation)
+    finally:
+        ai._bridge_set_state("idle", speaker="none", audio_level=0.0, status_text="")
+
+    ai.log("ACTION", f"system_controls[{parsed['kind']}] ok={res.get('ok')}")
+    try:
+        import trace_logger
+        trace_logger.trace("ROUTE", f"system_control:{parsed['kind']} ok={bool(res.get('ok'))}")
+    except Exception:
+        pass
+    _update_mem(
+        ai,
+        route=f"system_control:{parsed['kind']}",
+        meta={"ok": bool(res.get("ok")), **({"device": res["device"]} if res.get("device") else {})},
+    )
+    _speak_dual(ai, res["speech"], mode="answer" if res.get("ok") else "warning", tts_text=res.get("tts_text"))
+    return True
+
+
+def handle_system_admin_command(raw_cmd: str, detected_lang: str | None = None) -> bool:
+    from system_admin import answer_system_admin, parse_system_admin_intent
+    parsed = parse_system_admin_intent(raw_cmd)
+    if not parsed:
+        return False
+    ai = _ai()
+    lang = detected_lang or getattr(ai, "_current_lang", "en")
+    trace_logger.trace("ROUTE", f"system_admin:{parsed['kind']}")
+    ai._bridge_set_state("thinking", speaker="none", audio_level=0.0, status_text="System Info")
+    try:
+        res = answer_system_admin(parsed, lang=lang, confirm_fn=ai.ask_confirmation)
+    finally:
+        ai._bridge_set_state("idle", speaker="none", audio_level=0.0, status_text="")
+    trace_logger.trace("EXEC_END", f"system_admin:{parsed['kind']} ok={bool(res.get('ok'))}")
+    _update_mem(ai, route=f"system_admin:{parsed['kind']}")
+    _speak_dual(ai, res["speech"], mode="answer" if res.get("ok") else "warning", tts_text=res.get("tts_text"))
+    return True
+
+
+def handle_file_explorer_command(raw_cmd: str, detected_lang: str | None = None) -> bool:
+    from file_explorer_agent import handle_file_explorer_command as _run_fe
+    ai = _ai()
+    lang = detected_lang or getattr(ai, "_current_lang", "en")
+    ai._bridge_set_state("thinking", speaker="none", audio_level=0.0, status_text="Files")
+    try:
+        res = _run_fe(
+            raw_cmd,
+            lang=lang,
+            memory=getattr(ai, "_memory", None),
+            gemini_brain=getattr(ai, "_gemini_brain", None),
+        )
+    finally:
+        ai._bridge_set_state("idle", speaker="none", audio_level=0.0, status_text="")
+    if res is None:
+        return False
+    _update_mem(ai, route="file_explorer", meta={"path": res.get("path", "")})
+    _speak_dual(ai, res["speech"], mode="answer" if res.get("ok") else "warning", tts_text=res.get("tts_text"))
+    return True
+
+
+def handle_watcher_command(raw_cmd: str, detected_lang: str | None = None) -> bool:
+    from watcher_workflows import handle_watcher_command as _run_w
+    ai = _ai()
+    lang = detected_lang or getattr(ai, "_current_lang", "en")
+    res = _run_w(
+        raw_cmd,
+        lang=lang,
+        speak_fn=lambda msg, tts=None: _speak_dual(ai, msg, mode="answer", tts_text=tts),
+        confirm_fn=ai.ask_confirmation,
+    )
+    if res is None:
+        return False
+    _update_mem(ai, route=f"watcher:{res.get('kind')}")
+    _speak_dual(ai, res["speech"], mode="answer", tts_text=res.get("tts_text"))
     return True

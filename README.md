@@ -32,6 +32,12 @@ A Windows voice-and-command desktop AI assistant with Gemini-powered reasoning, 
    python -m unittest discover -s tests
    ```
 
+## One-Click Desktop App (`INSANE-Assistant.exe`)
+
+- **Native Tray & Suite Orchestrator (`launcher/`):** Launches `INSANE-Notch.exe`, `BatteryHealthChecker-Updated.exe --minimized`, and `ai_assistant.py` cleanly without spawning duplicate processes or a visible PowerShell/CMD window.
+- **On-Demand Live Console:** Left-click the System Tray icon to open the dark Control & Live Console window (`[LIVE]`, `[HEARD]`, `[SPEAK]`, `[ACTION]`, `[ECHO_GUARD]` + live ecosystem status pills), or right-click the tray icon to restart, toggle Windows auto-start, launch/focus sibling apps (`INSANE-NOTES.exe`, etc.), or quit cleanly.
+- **Config & Rotating Logs:** Auto-creates `launcher_config.json` and writes rotated logs to `logs/assistant.log` (`2 MB`, 1 backup). Rebuild from `launcher/` via `cargo build --release`.
+
 ## Tech Stack
 
 - **Language:** Python 3

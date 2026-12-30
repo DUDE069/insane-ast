@@ -161,6 +161,52 @@ def _patch():
     ai._gemini_brain.translate = fake_translate
 
 
+def test_instant_media_and_volume_routing():
+    import intent_repair
+
+    media_calls: list[tuple[str, bool]] = []
+    vol_calls: list[int] = []
+    cur_vol = [60]
+
+    orig_media = ai.media_action
+    orig_set_vol = ai.set_system_volume_raw
+    orig_get_vol = ai.get_current_volume_percent
+    ai.media_action = lambda action, prefer_video=False: media_calls.append((action, bool(prefer_video)))
+    ai.set_system_volume_raw = lambda v: (cur_vol.__setitem__(0, int(v)), vol_calls.append(int(v)))
+    ai.get_current_volume_percent = lambda: cur_vol[0]
+    try:
+        # Must NOT be rewritten by fast_repair_command
+        for protected in ("change the music", "go to previous music", "change the video", "down the volume"):
+            assert intent_repair.fast_repair_command(protected) is None, protected
+
+        # Next / change music & video
+        for phrase, exp_video in [
+            ("change the music", False),
+            ("agla gaana", False),
+            ("change the video", True),
+        ]:
+            media_calls.clear(); spoken.clear()
+            route(phrase)
+            assert media_calls == [("next", exp_video)], (phrase, media_calls)
+
+        # Previous music ("go to previous music" must NOT trigger switch_to_window)
+        for phrase in ("go to previous music", "pichla gaana"):
+            media_calls.clear(); spoken.clear()
+            route(phrase)
+            assert media_calls == [("previous", False)], (phrase, media_calls)
+
+        # Volume down in EN & Hinglish ("down the volume", "awaz kam karo")
+        for phrase in ("down the volume", "awaz kam karo"):
+            vol_calls.clear(); cur_vol[0] = 60; spoken.clear()
+            route(phrase)
+            assert vol_calls == [50], (phrase, vol_calls)
+            assert spoken, phrase
+    finally:
+        ai.media_action = orig_media
+        ai.set_system_volume_raw = orig_set_vol
+        ai.get_current_volume_percent = orig_get_vol
+
+
 def main() -> int:
     _patch()
     tests = [
@@ -173,6 +219,7 @@ def main() -> int:
         test_hinglish_khud_ko_band_karo_is_self_exit,
         test_translate_command_english_to_hindi,
         test_translate_reference_command_uses_previous_utterance,
+        test_instant_media_and_volume_routing,
     ]
     for fn in tests:
         fn()
