@@ -29,6 +29,7 @@ forbidden = (
     "pyttsx3",
     "mss",
     "desktop_automation.engine",
+    "desktop_automation.overlay",
     "relay_bridge",
     "cloud_dispatcher",
     "notifier_triage",

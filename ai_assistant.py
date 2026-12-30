@@ -4,6 +4,7 @@ import sys as _sys
 import atexit
 
 import trace_logger
+import resource_guard
 
 if __name__ == "__main__":
     _sys.modules.setdefault("ai_assistant", _sys.modules["__main__"])
@@ -625,6 +626,35 @@ _last_toggle_time      = 0
 _last_wake_toggle_time = 0
 _last_priv_toggle_time = 0
 
+# Push-to-Talk (Ctrl+Shift+Space).  One immediate listening turn that bypasses
+# wake word, fullscreen auto-yield, and loud-media suppression for a single turn.
+_ptt_requested = False
+_ptt_active = False
+PTT_HOTKEY = os.getenv("PTT_HOTKEY", "ctrl+shift+space").strip().lower()
+
+
+def request_ptt():
+    """Hotkey callback: flag a single Push-to-Talk turn for the main loop."""
+    global _ptt_requested
+    _ptt_requested = True
+
+
+def consume_ptt() -> bool:
+    """Consume and return the pending PTT request flag (main loop only)."""
+    global _ptt_requested
+    flag = _ptt_requested
+    _ptt_requested = False
+    return flag
+
+
+def is_ptt_active() -> bool:
+    return _ptt_active
+
+
+def set_ptt_active(value: bool) -> None:
+    global _ptt_active
+    _ptt_active = bool(value)
+
 def toggle_assistant():
     global assistant_enabled, listening_active, _last_toggle_time
     now = time.time()
@@ -797,7 +827,11 @@ def _register_hotkeys_once() -> None:
             kb_lib.add_hotkey("ctrl+shift+p", toggle_private_mode)
             kb_lib.add_hotkey("ctrl+shift+m", toggle_wake_word)
             kb_lib.add_hotkey("ctrl+shift+q", quit_assistant_hotkey)
-            log("HOTKEY", "I=toggle | P=private | M=wake word | Q=quit")
+            kb_lib.add_hotkey(PTT_HOTKEY, request_ptt)
+            log(
+                "HOTKEY",
+                f"I=toggle | P=private | M=wake word | Q=quit | {PTT_HOTKEY}=push-to-talk",
+            )
         except Exception as e:
             log("WARN", f"Hotkey registration failed: {e}. Run as administrator.")
     else:
@@ -860,39 +894,79 @@ def has_pending_context() -> bool:
                 time.time() <= _pending_context["expires_at"])
 
 
+import queue as _queue
+
+_awaiting_confirmation = False
+_text_confirm_queue: "_queue.Queue[str]" = _queue.Queue(maxsize=8)
+_command_exec_lock = _threading.RLock()
+
+
+def _pop_text_confirm_nowait() -> str:
+    try:
+        return str(_text_confirm_queue.get_nowait() or "").strip().lower()
+    except Exception:
+        return ""
+
+
+def _drain_text_confirm_queue() -> None:
+    while not _text_confirm_queue.empty():
+        try:
+            _text_confirm_queue.get_nowait()
+        except Exception:
+            break
+
+
 def ask_confirmation(question: str) -> bool:
-    """
-    Ask a yes/no question and wait for reply.
-    Listens inline (same call stack) so shutdown/restart/agent flows work cleanly.
-    """
-    if is_hinglish_mode():
-        speak(f"{question} Confirm karne ke liye haan ya yes bolo, ya cancel karne ke liye no bolo.")
-    else:
-        speak(f"{question} Say yes to confirm or no to cancel.")
+    """Ask yes/no and accept EITHER voice OR typed y/yes/n/no confirmation cleanly."""
+    global _awaiting_confirmation
+    _awaiting_confirmation = True
+    try:
+        if is_hinglish_mode():
+            speak(f"{question} Confirm karne ke liye haan ya yes bolo (ya Command box mein y likhein), cancel ke liye no bolo.")
+        else:
+            speak(f"{question} Say yes to confirm (or type y) or no to cancel.")
 
-    _yes_tokens = ("yes", "yeah", "yep", "confirm", "sure", "ok", "okay",
-                   "do it", "go ahead", "haan", "ji haan", "bilkul", "bhej do", "kar do")
-    _no_tokens = ("no", "nope", "cancel", "stop", "nahi", "mat karo", "mat bhejo", "don't")
+        _yes_exact = {"y", "yes", "yeah", "yep", "confirm", "sure", "ok", "okay", "haan", "han", "ji"}
+        _yes_tokens = ("yes", "yeah", "yep", "confirm", "sure", "okay",
+                       "do it", "go ahead", "haan", "ji haan", "bilkul", "bhej do", "kar do")
+        _no_exact = {"n", "no", "nope", "cancel", "stop", "nahi", "na"}
+        _no_tokens = ("nope", "cancel", "stop", "nahi", "mat karo", "mat bhejo", "don't")
 
-    response = listen_once(timeout=7).lower().strip()
-    log("HEARD", f"Confirmation inline: '{response}'")
+        def _check_reply(resp: str) -> bool | None:
+            r = re.sub(r"[.,!?;:]+", " ", str(resp or "").lower()).strip()
+            if not r:
+                return None
+            if r in _no_exact or any(w in r.split() for w in _no_exact) or any(w in r for w in _no_tokens):
+                say_localized("Cancelled.", "Cancel kar diya.", mode="normal")
+                return False
+            if r in _yes_exact or any(w in r.split() for w in _yes_exact) or any(w in r for w in _yes_tokens):
+                return True
+            return None
 
-    if any(w in response for w in _no_tokens):
-        say_localized("Cancelled.", "Cancel kar diya.", mode="normal")
+        text_ans = _pop_text_confirm_nowait()
+        response = text_ans if text_ans else listen_once(timeout=7).lower().strip()
+        if not response:
+            response = _pop_text_confirm_nowait()
+        log("HEARD", f"Confirmation inline: '{response}'")
+
+        verdict = _check_reply(response)
+        if verdict is not None:
+            return verdict
+
+        say_localized("Sorry, say yes or no.", "Sorry, haan ya na bolo.")
+        text_ans2 = _pop_text_confirm_nowait()
+        response2 = text_ans2 if text_ans2 else listen_once(timeout=6).lower().strip()
+        if not response2:
+            response2 = _pop_text_confirm_nowait()
+        log("HEARD", f"Confirmation retry: '{response2}'")
+        verdict2 = _check_reply(response2)
+        if verdict2 is not None:
+            return verdict2
+        say_localized("Cancelled for safety.", "Safety ke liye cancel kar diya.")
         return False
-    if any(w in response for w in _yes_tokens):
-        return True
-
-    say_localized("Sorry, say yes or no.", "Sorry, haan ya na bolo.")
-    response2 = listen_once(timeout=6).lower().strip()
-    log("HEARD", f"Confirmation retry: '{response2}'")
-    if any(w in response2 for w in _no_tokens):
-        say_localized("Cancelled.", "Cancel kar diya.")
-        return False
-    if any(w in response2 for w in _yes_tokens):
-        return True
-    say_localized("Cancelled for safety.", "Safety ke liye cancel kar diya.")
-    return False
+    finally:
+        _awaiting_confirmation = False
+        _drain_text_confirm_queue()
 
 
 def ask_and_wait(question: str, timeout: int = 10) -> str:
@@ -1297,6 +1371,7 @@ from command_handlers import (
     handle_desktop_automation,
     handle_ecosystem_command,
     handle_file_explorer_command,
+    handle_guide_annotate_command,
     handle_messaging_command,
     handle_narrated_message_check,
     handle_notification_recall,
@@ -1603,11 +1678,17 @@ def _capture_voiced_segment(
     log_listening: bool = True,
     live_preview_fn=None,
     speaker_monitor=None,
+    is_ptt: bool = False,
 ):
-    """Capture one VAD-gated speech segment with adaptive pause, live preview, & echo guard."""
-    global _user_speaking, _last_capture_meta
+    """Capture one VAD-gated speech segment with adaptive pause, live preview, & echo guard.
+
+    `is_ptt` marks a single Push-to-Talk turn: it bypasses wake-word gating,
+    fullscreen auto-yield, and the loud-media suppression for this capture only.
+    """
+    global _user_speaking, _last_capture_meta, _ptt_active
     import queue as _q
 
+    _ptt_active = is_ptt
     terminate_live_transcript()
     my_turn = _next_listen_turn_id()
     _last_capture_meta = {"turn_id": my_turn, "discarded_echo": False}
@@ -1656,6 +1737,18 @@ def _capture_voiced_segment(
         if live_mode != "gemini_chunked" or not started or not chunks:
             return
         if not _is_listen_turn_current(my_turn):
+            return
+        # Phase 2: only fire [LIVE] Gemini partials when the assistant is
+        # actually available to act (PTT, open slot, or wake word disabled).
+        # During idle wake-word listening, skip partials to avoid burning
+        # quota on background movie/music dialogue.
+        if (
+            resource_guard.LIVE_TRANSCRIPT_ONLY_WHEN_ACTIVE
+            and wake_word_required
+            and not is_ptt
+            and _memory.get_pending_slot() is None
+            and not pending_action
+        ):
             return
         # Skip wasted partial STT requests only when buffered audio sits flat at ambient bleed floor.
         dyn_floor = max(0.0008, _cur_bleed_baseline() * 1.25)
@@ -1720,6 +1813,10 @@ def _capture_voiced_segment(
             limit = idle_max_chunks
             while idx < limit:
                 idx += 1
+                if _awaiting_confirmation and not _text_confirm_queue.empty():
+                    terminate_live_transcript()
+                    _bridge_set_state("idle", speaker="none", audio_level=0.0, status_text="")
+                    return None
                 if stt_engine.is_capture_blocked():
                     terminate_live_transcript()
                     _last_capture_meta = {"turn_id": my_turn, "discarded_echo": True}
@@ -1795,6 +1892,7 @@ def _capture_voiced_segment(
         return None
     bleed_baseline_val = _cur_bleed_baseline()
     voiced_p90_val = 0.0
+    max_spk_val = max(spk_env) if spk_env else 0.0
     if monitor is not None and echo_mode != "off" and mic_env:
         import audio_guard
         voiced_p90_val = audio_guard.compute_voiced_p90(voiced_mic_env or mic_env)
@@ -1806,14 +1904,27 @@ def _capture_voiced_segment(
             has_live_partial=bool(_last_live_preview_by_turn.get(my_turn)),
             voiced_p90=voiced_p90_val,
             bleed_baseline=bleed_baseline_val,
+            max_spk=max_spk_val,
+            is_ptt=is_ptt,
         )
         if verdict.get("is_bleed"):
             _last_capture_meta = {
                 "turn_id": my_turn,
                 "discarded_echo": True,
                 "discarded_speaker": True,
-                "max_spk": max(spk_env) if spk_env else 0.0,
+                "max_spk": max_spk_val,
             }
+            # Phase 2: loud-media circuit breaker — one clean GATE BLOCKED trace
+            # line, zero Gemini call and zero Whisper CPU burn.
+            if verdict.get("reason") == "loud_media_bleed":
+                try:
+                    trace_logger.trace(
+                        "GATE",
+                        f"BLOCKED reason=loud_media_bleed max_spk={max_spk_val:.3f} "
+                        f"p90={voiced_p90_val:.3f} base={bleed_baseline_val:.3f}",
+                    )
+                except Exception:
+                    pass
             log(
                 "ECHO_GUARD",
                 f"Ignoring speaker playback ({verdict['reason']} "
@@ -1826,7 +1937,7 @@ def _capture_voiced_segment(
     _last_capture_meta = {
         "turn_id": my_turn,
         "discarded_echo": False,
-        "max_spk": max(spk_env) if spk_env else 0.0,
+        "max_spk": max_spk_val,
         "voiced_p90": voiced_p90_val,
         "bleed_baseline": bleed_baseline_val,
     }
@@ -1850,7 +1961,8 @@ def _ensure_audio_ducking_disabled_once() -> None:
             log("INFO", "Windows Communications audio ducking set to 'Do nothing' (speaker volume & bass protected)")
 
 
-def listen_once(timeout: int = 12, allow_continuation: bool = True) -> str:
+def listen_once(timeout: int = 12, allow_continuation: bool = True,
+                is_ptt: bool = False) -> str:
     """Capture voiced speech, drive ~25Hz RMS levels to the notch bridge, then STT.
 
     Pause-tolerant adaptive VAD:
@@ -1858,6 +1970,9 @@ def listen_once(timeout: int = 12, allow_continuation: bool = True) -> str:
       once speech starts, up to VAD_MAX_UTTERANCE_SECONDS (default 20s).
     - If the first chunk ends mid-thought (dangling connector/verb), opens one
       brief continuation window (~1.8s) and stitches both chunks together.
+
+    `is_ptt` marks a single Push-to-Talk turn: bypasses wake word, fullscreen
+    auto-yield, and loud-media suppression for this capture only.
     """
     global _last_stt_result, _translation_reference_source, _current_lang, _last_listen_discarded_by_echo, _trace_capture_turn
     _last_listen_discarded_by_echo = False
@@ -1882,6 +1997,7 @@ def listen_once(timeout: int = 12, allow_continuation: bool = True) -> str:
             max_utterance_seconds=max_utt_sec,
             mic_idx=mic_idx,
             log_listening=True,
+            is_ptt=is_ptt,
         )
         if audio_np is None:
             if _last_capture_meta.get("discarded_echo"):
@@ -1901,7 +2017,12 @@ def listen_once(timeout: int = 12, allow_continuation: bool = True) -> str:
         live_preview = _last_live_preview_by_turn.pop(capture_turn_id, "")
 
         _bridge_set_state("thinking", speaker="none", audio_level=0.0, status_text="")
-        result = stt_engine.transcribe_audio(audio_np, SAMPLE_RATE)
+        result = stt_engine.transcribe_audio(
+            audio_np,
+            SAMPLE_RATE,
+            max_spk=float(_last_capture_meta.get("max_spk", 0.0) or 0.0),
+            is_ptt=is_ptt,
+        )
         command_text, lang = stt_engine.resolve_command_text(result)
         raw_heard = str(result.get("raw_text") or command_text or "").strip()
 
@@ -1932,8 +2053,23 @@ def listen_once(timeout: int = 12, allow_continuation: bool = True) -> str:
 
         _current_lang = lang or "en"
 
-        # Semantic continuation grace window if utterance was cut off mid-thought
-        if allow_continuation and (raw_heard or command_text):
+        # Semantic continuation grace window if utterance was cut off mid-thought.
+        wake_present = bool(
+            stt_engine.detect_wake_word(raw_heard)
+            or stt_engine.detect_wake_word(command_text)
+        )
+        continuation_allowed = allow_continuation and (raw_heard or command_text)
+        # Phase 2: when wake word is required and no pending slot/PTT is open,
+        # drop non-wake clips immediately — never open a 1.8s continuation
+        # window on background movie/music dialogue (fixes T019/T024/T031).
+        if wake_word_required and not is_ptt:
+            if (
+                _memory.get_pending_slot() is None
+                and not pending_action
+                and not wake_present
+            ):
+                continuation_allowed = False
+        if continuation_allowed:
             import intent_repair
             check_target = raw_heard or command_text
             if intent_repair.needs_continuation(check_target) or intent_repair.needs_continuation(command_text):
@@ -2027,6 +2163,8 @@ def _initialize_startup_once() -> None:
     if _startup_initialized:
         return
     _startup_initialized = True
+    # Phase 1: run below normal priority so foreground games/video/mouse always win.
+    resource_guard.set_below_normal_priority()
     _register_hotkeys_once()
     log_startup_diagnostics()
     print("=" * 60)
@@ -2034,6 +2172,7 @@ def _initialize_startup_once() -> None:
     print("  Ctrl+Shift+I  = toggle ON/OFF")
     print("  Ctrl+Shift+P  = private mode")
     print("  Ctrl+Shift+M  = toggle wake word ON/OFF")
+    print(f"  {PTT_HOTKEY}   = push-to-talk (one turn, bypasses wake/fullscreen/media shield)")
     print("  Ctrl+Shift+Q  = quit assistant")
     print("  Say 'insane' + command  OR  just ask anything directly")
     print("=" * 60)
@@ -2536,16 +2675,17 @@ def is_local_command_intent(text: str) -> bool:
         "watch antigravity", "context reset", "naya topic", "forget previous",
         "shut yourself", "apne aap ko", "band ho jao", "what time", "kya time",
         "kitne baje", "samay", "tarikh", "date", "lock screen", "sleep",
+        "show me where", "kahan click", "kidhar click", "guide me", "highlight ",
     )
     return any(k in low for k in cmd_keywords)
 
 
 _SUGGESTED_ACTION_CONFIRM_RE = re.compile(
-    r"^(?:yes|yeah|yep|yup|haan|han|ha|ji|ji\s+haan|ok|okay|sure|karo|kar\s*do|kholo|khol\s*do|open\s+it|do\s+it|check\s+(?:it|karo)|go\s+ahead)\b",
+    r"^(?:y|yes|yeah|yep|yup|haan|han|ha|ji|ji\s+haan|ok|okay|sure|karo|kar\s*do|kholo|khol\s*do|open\s+it|do\s+it|check\s+(?:it|karo)|go\s+ahead)\b",
     re.IGNORECASE,
 )
 _SUGGESTED_ACTION_CANCEL_RE = re.compile(
-    r"^(?:no|nah|nope|nahi|mat\s+karo|rehne\s+do|cancel)\b",
+    r"^(?:n|no|nah|nope|nahi|mat\s+karo|rehne\s+do|cancel)\b",
     re.IGNORECASE,
 )
 
@@ -2701,6 +2841,8 @@ def _handle_command_impl(raw: str, detected_lang: str | None = None, _repaired: 
     if handle_system_admin_command(raw_clean, detected_lang=active_lang):
         return
     if handle_file_explorer_command(raw_clean, detected_lang=active_lang):
+        return
+    if handle_guide_annotate_command(raw_clean, detected_lang=active_lang):
         return
     if handle_desktop_automation(raw_clean, detected_lang=active_lang):
         return
@@ -3357,6 +3499,80 @@ def startup_greeting():
 
 # startup_greeting is launched from __main__ so importing this module has no audio side effects.
 
+def dispatch_text_command(raw_line: str) -> bool:
+    """Route a piped/typed `CMD:<text>` command straight into INSANE without mic/STT."""
+    global _trace_capture_turn, _current_lang
+    line = str(raw_line or "").strip()
+    if not line:
+        return False
+    if line.upper().startswith("CMD:"):
+        text = line[4:].strip()
+    else:
+        text = line
+    if not text:
+        return False
+
+    # If a blocking confirmation prompt is actively awaiting voice/text reply, satisfy it immediately.
+    if _awaiting_confirmation:
+        try:
+            _text_confirm_queue.put_nowait(text)
+            log("HEARD", f"[TEXT] Confirmation input: '{text}'")
+            return True
+        except Exception:
+            pass
+
+    has_wake = detect_wake_word(text)
+    core = extract_core_command(text) if has_wake else text
+    if not core:
+        return False
+
+    with _command_exec_lock:
+        try:
+            detected_lang = stt_engine.detect_text_language(core)
+        except Exception:
+            detected_lang = _current_lang or "en"
+        _current_lang = detected_lang
+
+        tid = trace_logger.new_turn()
+        _trace_capture_turn = True
+        trace_logger.trace("INPUT", f"mode=text cmd={core[:90]!r}", turn_id=tid)
+        log("HEARD", f"[TEXT] Command: '{core}' [lang={detected_lang}]")
+        try:
+            handle_command(core, detected_lang=detected_lang)
+        finally:
+            _trace_capture_turn = False
+            _bridge_set_state("idle", speaker="none", audio_level=0.0, status_text="")
+    return True
+
+
+def start_stdin_command_listener(stream=None) -> threading.Thread:
+    """Spawn lightweight daemon stdin reader accepting `CMD:<text>` lines cleanly."""
+    src = stream if stream is not None else _sys.stdin
+
+    def _reader() -> None:
+        while True:
+            try:
+                line = src.readline()
+            except Exception:
+                break
+            if not line:
+                break
+            cleaned = str(line).strip()
+            if not cleaned:
+                continue
+            if cleaned.upper().startswith("CMD:") or _env_bool("INSANE_ACCEPT_RAW_STDIN", False):
+                threading.Thread(
+                    target=dispatch_text_command,
+                    args=(cleaned,),
+                    name="insane-text-cmd",
+                    daemon=True,
+                ).start()
+
+    th = threading.Thread(target=_reader, name="insane-stdin-listener", daemon=True)
+    th.start()
+    return th
+
+
 # ========= MAIN LOOP =========
 def assistant_main_loop():
     global free_commands_left, wake_word_use_count, silent_mode
@@ -3375,8 +3591,26 @@ def assistant_main_loop():
             if not assistant_enabled:
                 time.sleep(0.3); continue
 
+            # Phase 1: fullscreen / loud-media auto-yield.  Keep hotkeys +
+            # Notch responsive, but reduce capture cadence and skip non-essential
+            # background checks while a movie/game/presentation is fullscreen or
+            # sustained loud speaker playback is detected.  Never yield during a
+            # Push-to-Talk turn.
+            ptt_turn = consume_ptt()
+            if (
+                not ptt_turn
+                and resource_guard.REALTIME_AUTO_YIELD
+                and (
+                    resource_guard.is_fullscreen_foreground()
+                    or float(_last_capture_meta.get("max_spk", 0.0) or 0.0) >= 0.15
+                )
+            ):
+                time.sleep(0.5)
+                _bridge_set_state("idle", speaker="none", audio_level=0.0, status_text="")
+                continue
+
             battery_monitor()
-            text = listen_once(timeout=8)
+            text = listen_once(timeout=8, is_ptt=ptt_turn)
             if not text: continue
 
             log("HEARD", f"You said: '{text}'")
@@ -3454,18 +3688,27 @@ def assistant_main_loop():
                 or core_norm.startswith("cancel")
             )
 
-            if has_wake:
+            if has_wake or ptt_turn:
                 auto_ok = True
+                ptt_label = " (push-to-talk)" if ptt_turn else ""
+                log("INFO", f"Turn accepted{ptt_label}: '{core}'")
                 if not core:
-                    beep_wake_confirm()
-                    wake_word_use_count += 1
-                    if wake_word_use_count >= 3:
-                        free_commands_left = 6; wake_word_use_count = 0
-                    full_cmd = listen_for_command()
-                    if full_cmd: handle_command(full_cmd)
+                    # Only a bare wake-word (no command) opens a follow-up listen;
+                    # a PTT turn always carries its command in `core`.
+                    if has_wake:
+                        beep_wake_confirm()
+                        wake_word_use_count += 1
+                        if wake_word_use_count >= 3:
+                            free_commands_left = 6; wake_word_use_count = 0
+                        full_cmd = listen_for_command()
+                        if full_cmd: handle_command(full_cmd)
+                        _bridge_set_state("idle")
+                        continue
+                    # PTT with empty text: nothing to do.
                     _bridge_set_state("idle")
                     continue
-                beep_wake_confirm()
+                if has_wake:
+                    beep_wake_confirm()
                 if has_pending_context():
                     pop_context()
             else:
@@ -3585,6 +3828,8 @@ if __name__ == '__main__':
 
     threading.Thread(target=startup_greeting, daemon=True).start()
     threading.Thread(target=assistant_main_loop, daemon=True).start()
+    if (not _sys.stdin.isatty()) or _env_bool("INSANE_STDIN_COMMANDS", False):
+        start_stdin_command_listener()
 
     log("SYSTEM", "Notch bridge is the single status renderer (Tk overlay removed)")
     try:

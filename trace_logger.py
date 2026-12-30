@@ -23,6 +23,7 @@ from typing import Any, Callable
 
 TRACE_EVENTS = (
     "CAPTURE",
+    "INPUT",
     "STT",
     "GATE",
     "ROUTE",

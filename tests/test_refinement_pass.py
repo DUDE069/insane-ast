@@ -68,7 +68,7 @@ def test_continuation_detection_and_stitching() -> None:
     TwoTurnFakeInputStream.call_idx = 0
     stt_calls = {"n": 0}
 
-    def fake_transcribe(audio, sr):
+    def fake_transcribe(audio, sr, **kwargs):
         stt_calls["n"] += 1
         if stt_calls["n"] == 1:
             return {"raw_text": "open", "english_text": "open", "language": "en", "provider": "gemini", "fallback": False}
@@ -77,9 +77,12 @@ def test_continuation_detection_and_stitching() -> None:
     ai.sd = SimpleNamespace(InputStream=TwoTurnFakeInputStream)
     st.drain_input_buffer = lambda *a, **k: True
     st.transcribe_audio = fake_transcribe
+    orig_wake = ai.wake_word_required
+    ai.wake_word_required = False  # continuation stitching is not wake-gated here
     try:
         out = ai.listen_once(timeout=4, allow_continuation=True)
     finally:
+        ai.wake_word_required = orig_wake
         ai.sd = orig_sd
         st.drain_input_buffer = orig_drain
         st.transcribe_audio = orig_transcribe

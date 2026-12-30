@@ -1075,6 +1075,65 @@ def _find_control_center(elements: list[dict[str, Any]], target: str) -> tuple[i
     return None
 
 
+_GUIDE_TARGET_RE = re.compile(
+    r"^(?:please\s+)?(?:"
+    r"show\s+me\s+where\s+(?:to\s+click\s+)?(?:the\s+|on\s+)?(?P<t1>.+)|"
+    r"where\s+(?:is|do\s+i\s+click)\s+(?:the\s+)?(?P<t2>.+)|"
+    r"(?:kahan|kidhar)\s+click\s+karna\s+hai(?:\s+(?P<t3>.+))?|"
+    r"(?:(?P<t4>.+?)\s+)?(?:kahan|kidhar)\s+click\s+karna\s+hai|"
+    r"guide\s+me(?:\s+(?:to|on|where\s+to\s+click|for))?\s+(?P<t5>.+)|"
+    r"highlight\s+(?:the\s+)?(?P<t6>.+)"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def parse_guide_target_intent(cmd: str) -> str | None:
+    """Parse 'show me where to click <target>' / 'kahan click karna hai' without clicking."""
+    raw = re.sub(r"[?!.,;]+", " ", str(cmd or "").strip())
+    raw = re.sub(r"\s+", " ", raw).strip()
+    if not raw:
+        return None
+    m = _GUIDE_TARGET_RE.match(raw)
+    if not m:
+        return None
+    for k in ("t1", "t2", "t3", "t4", "t5", "t6"):
+        val = (m.group(k) or "").strip()
+        if val:
+            val = re.sub(r"\b(?:button|icon|option|link|please|par|pe)\b$", "", val, flags=re.IGNORECASE).strip()
+            return val or raw
+    return ""
+
+
+def handle_guide_annotate_command(
+    cmd: str,
+    detected_lang: str | None = None,
+    *,
+    guide_fn: Any = None,
+) -> bool:
+    """Handle Guide / Annotate commands by drawing a click-through overlay (zero mouse click)."""
+    target = parse_guide_target_intent(cmd)
+    if target is None:
+        return False
+
+    ai = _ai()
+    lang = detected_lang or getattr(ai, "_current_lang", "en")
+    ai._bridge_set_state("acting", speaker="none", audio_level=0.0, status_text="Guide")
+    try:
+        if guide_fn is not None:
+            res = guide_fn(target, lang=lang)
+        else:
+            from desktop_automation.engine import guide_target_on_screen
+            res = guide_target_on_screen(target, lang=lang)
+    finally:
+        ai._bridge_set_state("idle", speaker="none", audio_level=0.0, status_text="")
+
+    ai.log("ACTION", f"guide_annotate target={target!r} ok={res.get('ok')} clicked={res.get('clicked')}")
+    _update_mem(ai, route="guide_annotate", meta={"target": target, "ok": bool(res.get("ok"))})
+    _speak_dual(ai, res["speech"], mode="answer" if res.get("ok") else "warning", tts_text=res.get("tts_text"))
+    return True
+
+
 def handle_desktop_automation(cmd: str, detected_lang: str | None = None) -> bool:
     """Lazy-wired handler for DesktopEngine (single-step + Skydive Vision/UIA multi-step)."""
     low = (cmd or "").strip().lower()
@@ -1536,11 +1595,11 @@ def handle_narrated_message_check(
 # ========= STRUCTURED MESSAGING SLOT-FILLING & REAL EXECUTION =========
 
 _CONFIRM_SEND_RE = re.compile(
-    r"^(?:haan|han|ha|ji|ji\s+haan|yes|yeah|yep|yup|send|send\s+it|bhej\s*do|bhejo|kar\s*do|ok|okay|sure|proceed)\b",
+    r"^(?:y|haan|han|ha|ji|ji\s+haan|yes|yeah|yep|yup|send|send\s+it|bhej\s*do|bhejo|kar\s*do|ok|okay|sure|proceed)\b",
     re.IGNORECASE,
 )
 _CANCEL_SEND_RE = re.compile(
-    r"^(?:nahi|na|no|cancel|mat\s+bhejo|chhodo|rehne\s+do|stop|abort)\b",
+    r"^(?:n|nahi|na|no|cancel|mat\s+bhejo|chhodo|rehne\s+do|stop|abort)\b",
     re.IGNORECASE,
 )
 _MSG_SEND_INTENT_RE = re.compile(

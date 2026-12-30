@@ -30,6 +30,8 @@ from pathlib import Path
 
 from dotenv import dotenv_values, load_dotenv
 
+import resource_guard
+
 DEFAULT_STT_PROVIDER = "gemini"
 DEFAULT_GEMINI_STT_MODEL = "gemini-3.5-flash-lite"
 GEMINI_STT_MODEL = DEFAULT_GEMINI_STT_MODEL
@@ -39,12 +41,16 @@ ECHO_COOLDOWN_SECONDS = 0.65
 DEFAULT_LIVE_TRANSCRIPT_MODE = "gemini_chunked"
 DEFAULT_LIVE_TRANSCRIPT_INTERVAL = 1.2
 
-WHISPER_MODEL_NAME = "base"
-WHISPER_DEVICE = "cpu"
-WHISPER_COMPUTE_TYPE = "int8"
-# Minimal wake/name bias only — never seed command sentences (prevents
-# Whisper from hallucinating pre-baked phrases on silence or noise).
-WHISPER_INITIAL_PROMPT = "Insane. Ariyan."
+# Quota / 429 handling (separate from 401/403 auth errors).
+_STT_429_COOLDOWN_UNTIL: float = 0.0  # time.monotonic() clock
+_STT_429_NOTICE_LOGGED = False
+_STT_COOLDOWN_LOCK = threading.RLock()
+_DEFAULT_429_COOLDOWN_SECONDS = 300.0
+_MAX_429_COOLDOWN_SECONDS = 1800.0
+
+# Whisper idle auto-unload (tracked here; resource_guard mirrors the same env).
+_WHISPER_LAST_USED_TS: float | None = None
+_WHISPER_UNLOAD_LOCK = threading.RLock()
 
 _ENV_PATH = Path(__file__).resolve().parent / ".env"
 
@@ -68,7 +74,154 @@ def load_stt_env(env_path: str | Path | None = None) -> dict[str, str]:
     return {}
 
 
+def _env_int(name: str, default: int, low: int, high: int) -> int:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(low, min(high, int(raw)))
+    except Exception:
+        return default
+
+
+WHISPER_MODEL_NAME = "base"
+WHISPER_DEVICE = "cpu"
+WHISPER_COMPUTE_TYPE = "int8"
+WHISPER_IDLE_UNLOAD_SECONDS = _env_int(
+    "WHISPER_IDLE_UNLOAD_SECONDS", 120, 5, 86400
+)
+# Minimal wake/name bias only — never seed command sentences (prevents
+# Whisper from hallucinating pre-baked phrases on silence or noise).
+WHISPER_INITIAL_PROMPT = "Insane. Ariyan."
+
+
 load_stt_env()
+
+
+def _is_quota_error(exc: BaseException) -> bool:
+    """True for HTTP 429 / RESOURCE_EXHAUSTED / rate-limit quota errors only.
+
+    Deliberately separate from auth errors (401/403) so a quota exhaustion is
+    never mislogged as "Gemini auth rejected".
+    """
+    msg = str(exc or "").lower()
+    return any(
+        tok in msg
+        for tok in (
+            "429",
+            "resource_exhausted",
+            "rate limit",
+            "quota",
+            "quota exceeded",
+        )
+    )
+
+
+def _parse_retry_delay(exc: BaseException) -> float:
+    """Extract server retryDelay seconds from a 429 error message.
+
+    Handles forms like `retryDelay: "300s"`, `retry_delay=60`, or a plain
+    trailing seconds value. Defaults to `_DEFAULT_429_COOLDOWN_SECONDS`; capped
+    at `_MAX_429_COOLDOWN_SECONDS` (default 1800s / 30 min for daily RPD).
+    """
+    msg = str(exc or "")
+    import re as _re
+
+    m = _re.search(r'retry.?delay["\']?\s*:\s*["\']?(\d+(?:\.\d+)?)\s*([sm]?)', msg, _re.I)
+    if m:
+        try:
+            val = float(m.group(1))
+            unit = m.group(2).lower()
+            if unit == "m":
+                val *= 60.0
+            return max(0.0, min(_MAX_429_COOLDOWN_SECONDS, val))
+        except Exception:
+            pass
+    m = _re.search(r'retry.?delay["\']?\s*=\s*(\d+(?:\.\d+)?)', msg, _re.I)
+    if m:
+        try:
+            return max(0.0, min(_MAX_429_COOLDOWN_SECONDS, float(m.group(1))))
+        except Exception:
+            pass
+    return _DEFAULT_429_COOLDOWN_SECONDS
+
+
+def set_stt_quota_cooldown(seconds: float | None = None, exc: BaseException | None = None) -> float:
+    """Mark Gemini STT as quota-cooled-down for `seconds` (monotonic clock).
+
+    Returns the cooldown seconds actually stored.  Logs nothing here — the
+    caller logs a single clean notice once.
+    """
+    global _STT_429_COOLDOWN_UNTIL, _STT_429_NOTICE_LOGGED
+    if exc is not None and seconds is None:
+        seconds = _parse_retry_delay(exc)
+    if seconds is None:
+        seconds = _DEFAULT_429_COOLDOWN_SECONDS
+    seconds = max(0.0, min(_MAX_429_COOLDOWN_SECONDS, float(seconds)))
+    with _STT_COOLDOWN_LOCK:
+        _STT_429_COOLDOWN_UNTIL = time.monotonic() + seconds
+        _STT_429_NOTICE_LOGGED = False  # allow a fresh clean notice next cycle
+    return seconds
+
+
+def is_stt_in_cooldown() -> bool:
+    with _STT_COOLDOWN_LOCK:
+        return time.monotonic() < _STT_429_COOLDOWN_UNTIL
+
+
+def get_stt_cooldown_remaining() -> float:
+    with _STT_COOLDOWN_LOCK:
+        return max(0.0, _STT_429_COOLDOWN_UNTIL - time.monotonic())
+
+
+def reset_stt_cooldown() -> None:
+    global _STT_429_COOLDOWN_UNTIL, _STT_429_NOTICE_LOGGED
+    with _STT_COOLDOWN_LOCK:
+        _STT_429_COOLDOWN_UNTIL = 0.0
+        _STT_429_NOTICE_LOGGED = False
+
+
+def should_log_stt_quota_notice() -> bool:
+    global _STT_429_COOLDOWN_UNTIL, _STT_429_NOTICE_LOGGED
+    with _STT_COOLDOWN_LOCK:
+        flag = not _STT_429_NOTICE_LOGGED and is_stt_in_cooldown()
+        if flag:
+            _STT_429_NOTICE_LOGGED = True
+        return flag
+
+
+# ---------------------------------------------------------------------------
+# Whisper idle auto-unload tracking (thread-safe)
+# ---------------------------------------------------------------------------
+def record_whisper_use(now: float | None = None) -> None:
+    """Call whenever Whisper is loaded or used so idle-unload clock resets."""
+    global _WHISPER_LAST_USED_TS
+    t = time.monotonic() if now is None else float(now)
+    with _WHISPER_UNLOAD_LOCK:
+        _WHISPER_LAST_USED_TS = t
+
+
+def whisper_idle_seconds(now: float | None = None) -> float:
+    t = time.monotonic() if now is None else float(now)
+    with _WHISPER_UNLOAD_LOCK:
+        if _WHISPER_LAST_USED_TS is None:
+            return float("inf")
+        return max(0.0, t - _WHISPER_LAST_USED_TS)
+
+
+def should_unload_idle_whisper(now: float | None = None) -> bool:
+    return whisper_idle_seconds(now) >= WHISPER_IDLE_UNLOAD_SECONDS
+
+
+def reset_whisper_unload_state() -> None:
+    global _WHISPER_LAST_USED_TS
+    with _WHISPER_UNLOAD_LOCK:
+        _WHISPER_LAST_USED_TS = None
+
+
+class _GeminiQuotaCooldownError(RuntimeError):
+    """Raised when Gemini STT is skipped because it is in a 429 cooldown window."""
+
 
 STT_SYSTEM_PROMPT = """\
 You are a precise, hallucination-free multilingual speech-to-text engine for a Windows voice assistant.
@@ -410,7 +563,18 @@ def _is_transient_api_error(exc: BaseException) -> bool:
 
 
 def _call_gemini_stt(wav_bytes: bytes) -> str:
-    """Gemini Flash-Lite STT call with short backoff retries on transient 503/429."""
+    """Gemini Flash-Lite STT call with short backoff retries on transient 503/429.
+
+    Honors the 429 quota cooldown: if a previous call hit RESOURCE_EXHAUSTED,
+    raises _GeminiQuotaCooldownError immediately instead of hammering the endpoint.
+    A genuine 429 sets a cooldown (parsed retryDelay, capped) and logs a single
+    clean notice once — it is never mislogged as "Gemini auth rejected".
+    """
+    if is_stt_in_cooldown():
+        rem = get_stt_cooldown_remaining()
+        raise _GeminiQuotaCooldownError(
+            f"Gemini STT in 429 quota cooldown ({rem:.0f}s remaining)"
+        )
     api_key = get_gemini_api_key()
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY missing")
@@ -439,6 +603,17 @@ def _call_gemini_stt(wav_bytes: bytes) -> str:
             break
         except BaseException as exc:
             last_exc = exc
+            if _is_quota_error(exc):
+                # Quota exhaustion: set cooldown, log one clean notice, never
+                # mark as auth rejected, and do not retry blindly.
+                set_stt_quota_cooldown(exc=exc)
+                if should_log_stt_quota_notice():
+                    rem = int(round(get_stt_cooldown_remaining() / 60.0))
+                    print(
+                        f"[STT] Gemini 429 quota exhausted — pausing cloud STT "
+                        f"for {rem}m; Push-to-Talk uses capped local Whisper."
+                    )
+                raise
             if _is_auth_error(exc) or not _is_transient_api_error(exc):
                 raise
     if last_exc is not None:
@@ -495,16 +670,29 @@ _whisper_load_lock = threading.Lock()
 
 
 def load_whisper_model(model_name: str | None = None):
-    """Lazy-load faster-whisper (default multilingual base) on CPU with int8."""
+    """Lazy-load faster-whisper (default multilingual base) on CPU with int8.
+
+    Locked to CPU (never touches Intel Iris Xe GPU):
+      device="cpu", compute_type="int8", cpu_threads=2 (env WHISPER_CPU_THREADS),
+      num_workers=1.
+    Records use so the idle auto-unload clock resets.
+    """
     global _whisper_model, _whisper_model_id
     target_model = _clean_env_value(model_name) or get_whisper_model_name()
     if _whisper_model is not None and _whisper_model_id == target_model:
+        record_whisper_use()
         return _whisper_model
     with _whisper_load_lock:
         if _whisper_model is not None and _whisper_model_id == target_model:
+            record_whisper_use()
             return _whisper_model
         from faster_whisper import WhisperModel  # lazy import
-        kwargs = {"device": WHISPER_DEVICE, "compute_type": WHISPER_COMPUTE_TYPE}
+        kwargs = {
+            "device": WHISPER_DEVICE,
+            "compute_type": WHISPER_COMPUTE_TYPE,
+            "cpu_threads": resource_guard.WHISPER_CPU_THREADS,
+            "num_workers": 1,
+        }
         try:
             _whisper_model = WhisperModel(
                 target_model, local_files_only=True, **kwargs)
@@ -512,6 +700,7 @@ def load_whisper_model(model_name: str | None = None):
             _whisper_model = WhisperModel(
                 target_model, local_files_only=False, **kwargs)
         _whisper_model_id = target_model
+        record_whisper_use()
         return _whisper_model
 
 
@@ -559,6 +748,7 @@ def is_hallucinated_transcript(text: str) -> bool:
 
 def transcribe_with_whisper(audio_np, sample_rate: int = 16000) -> dict:
     """Offline fallback transcription (multilingual base, int8, vocab prompt)."""
+    record_whisper_use()
     model_name = get_whisper_model_name()
     model = load_whisper_model(model_name)
     transcribe_kwargs = {
@@ -592,6 +782,36 @@ def transcribe_with_whisper(audio_np, sample_rate: int = 16000) -> dict:
         "provider": "whisper",
         "model": model_name,
         "fallback": False,
+    }
+
+
+def maybe_unload_idle_whisper(now: float | None = None) -> bool:
+    """Release the in-memory Whisper model + run gc.collect() after
+    WHISPER_IDLE_UNLOAD_SECONDS of non-use. Returns True if unloaded."""
+    global _whisper_model, _whisper_model_id
+    if not should_unload_idle_whisper(now):
+        return False
+    with _whisper_load_lock:
+        if not should_unload_idle_whisper(now):
+            return False
+        _whisper_model = None
+        _whisper_model_id = None
+        reset_whisper_unload_state()
+    try:
+        import gc
+        gc.collect()
+    except Exception:
+        pass
+    return True
+
+
+def get_whisper_unload_status() -> dict:
+    return {
+        "loaded": _whisper_model is not None,
+        "model_id": _whisper_model_id,
+        "idle_seconds": whisper_idle_seconds(),
+        "unload_after_seconds": WHISPER_IDLE_UNLOAD_SECONDS,
+        "should_unload": should_unload_idle_whisper(),
     }
 
 
@@ -645,17 +865,41 @@ def get_stt_provider() -> str:
 
 
 def transcribe_audio(audio_np, sample_rate: int = 16000,
-                     provider: str | None = None) -> dict:
-    """Transcribe speech audio: Gemini primary, seamless Whisper fallback."""
+                     provider: str | None = None,
+                     max_spk: float | None = None,
+                     is_ptt: bool = False,
+                     allow_whisper_fallback: bool = True) -> dict:
+    """Transcribe speech audio: Gemini primary, seamless Whisper fallback.
+
+    Quota / loud-media shields:
+      * If Gemini STT is in a 429 quota cooldown, skip the cloud call entirely
+        (no hammering of a quota-exhausted endpoint).
+      * If `max_spk >= 0.12` (loud continuous media/movie playback) and this is
+        not a Push-to-Talk turn, never run faster_whisper fallback — return an
+        empty result silently in ~0ms instead of burning 15-30s of CPU.
+      * The `max_spk` guard only applies to the Whisper fallback path — it must
+        never block a valid Gemini call that has already passed the audio_guard
+        loud-media check.
+    """
     global _gemini_auth_rejected, _gemini_auth_reason
     provider = (provider or get_stt_provider()).strip().lower()
     gemini_error = None
+    max_spk = 0.0 if max_spk is None else float(max_spk)
+
     if provider == "gemini":
         if _gemini_auth_rejected:
             gemini_error = _gemini_auth_reason or "Gemini auth rejected"
+        elif is_stt_in_cooldown():
+            # Quota cooldown: skip Gemini cloud call entirely.
+            gemini_error = (
+                f"Gemini STT in 429 quota cooldown "
+                f"({get_stt_cooldown_remaining():.0f}s remaining)"
+            )
         else:
             try:
                 return transcribe_with_gemini(audio_np, sample_rate)
+            except _GeminiQuotaCooldownError as exc:
+                gemini_error = str(exc)
             except Exception as exc:
                 gemini_error = f"{type(exc).__name__}: {exc}"
                 if _is_auth_error(exc):
@@ -665,6 +909,40 @@ def transcribe_audio(audio_np, sample_rate: int = 16000,
                         f"[STT] Gemini auth rejected ({gemini_error}) — "
                         f"falling back to offline Whisper ({get_whisper_model_name()}, {WHISPER_COMPUTE_TYPE})."
                     )
+
+    # Loud-media circuit breaker blocks Whisper fallback only when Gemini
+    # is unavailable (cooldown, timeout, or auth error) AND this is not PTT.
+    # Never block a valid Gemini call that already passed audio_guard.
+    if (not is_ptt) and max_spk >= 0.12 and gemini_error:
+        return {
+            "raw_text": "",
+            "english_text": "",
+            "language": "en",
+            "provider": "whisper",
+            "model": get_whisper_model_name(),
+            "fallback": True,
+            "filtered_hallucination": True,
+            "whisper_skipped_loud_media": True,
+            "max_spk": max_spk,
+        }
+
+    if not allow_whisper_fallback:
+        if gemini_error and not ((not is_ptt) and max_spk >= 0.12) and not is_ptt:
+            # Whisper fallback disabled but Gemini also failed for a
+            # reason other than the max_spk blocker (e.g. cooldown on
+            # a quiet clip).  Raise so the caller knows Gemini failed.
+            raise RuntimeError(
+                f"Gemini failed ({gemini_error}); Whisper fallback disabled"
+            )
+        # Gemini succeeded or max_spk >= 0.12 blocker applied; Whisper
+        # fallback is simply disabled without error.  PTT bypasses the
+        # blocker entirely, so we don't raise even if Gemini failed.
+        return {
+            "raw_text": "", "english_text": "", "language": "en",
+            "provider": "whisper", "model": get_whisper_model_name(),
+            "fallback": False, "whisper_skipped": True,
+        }
+
     try:
         result = transcribe_with_whisper(audio_np, sample_rate)
     except Exception as w_exc:
@@ -676,6 +954,7 @@ def transcribe_audio(audio_np, sample_rate: int = 16000,
     if gemini_error:
         result["fallback"] = True
         result["gemini_error"] = gemini_error
+    result["max_spk"] = max_spk
     return result
 
 

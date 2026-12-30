@@ -5,6 +5,7 @@
 import os
 import json
 import time
+import threading
 from dotenv import dotenv_values, load_dotenv
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
@@ -53,6 +54,89 @@ def _is_auth_error(exc: BaseException) -> bool:
             "api key not valid",
         )
     )
+
+
+def _is_quota_error(exc: BaseException) -> bool:
+    """True for HTTP 429 / RESOURCE_EXHAUSTED / rate-limit quota errors only.
+
+    Deliberately separate from auth errors (401/403).
+    """
+    msg = str(exc or "").lower()
+    return any(
+        tok in msg
+        for tok in (
+            "429",
+            "resource_exhausted",
+            "rate limit",
+            "quota",
+            "quota exceeded",
+        )
+    )
+
+
+def _parse_retry_delay(exc: BaseException) -> float:
+    import re as _re
+    msg = str(exc or "")
+    m = _re.search(r'retry.?delay["\']?\s*:\s*["\']?(\d+(?:\.\d+)?)\s*([sm]?)', msg, _re.I)
+    if m:
+        try:
+            val = float(m.group(1))
+            if m.group(2).lower() == "m":
+                val *= 60.0
+            return max(0.0, min(1800.0, val))
+        except Exception:
+            pass
+    m = _re.search(r'retry.?delay["\']?\s*=\s*(\d+(?:\.\d+)?)', msg, _re.I)
+    if m:
+        try:
+            return max(0.0, min(1800.0, float(m.group(1))))
+        except Exception:
+            pass
+    return 300.0
+
+
+_QUOTA_COOLDOWN_UNTIL: float = 0.0
+_QUOTA_NOTICE_LOGGED = False
+_QUOTA_LOCK = threading.RLock()
+
+
+def set_quota_cooldown(seconds: float | None = None, exc: BaseException | None = None) -> float:
+    global _QUOTA_COOLDOWN_UNTIL, _QUOTA_NOTICE_LOGGED
+    if exc is not None and seconds is None:
+        seconds = _parse_retry_delay(exc)
+    if seconds is None:
+        seconds = 300.0
+    seconds = max(0.0, min(1800.0, float(seconds)))
+    with _QUOTA_LOCK:
+        _QUOTA_COOLDOWN_UNTIL = time.monotonic() + seconds
+        _QUOTA_NOTICE_LOGGED = False
+    return seconds
+
+
+def is_quota_cooldown() -> bool:
+    with _QUOTA_LOCK:
+        return time.monotonic() < _QUOTA_COOLDOWN_UNTIL
+
+
+def get_quota_cooldown_remaining() -> float:
+    with _QUOTA_LOCK:
+        return max(0.0, _QUOTA_COOLDOWN_UNTIL - time.monotonic())
+
+
+def reset_quota_cooldown() -> None:
+    global _QUOTA_COOLDOWN_UNTIL, _QUOTA_NOTICE_LOGGED
+    with _QUOTA_LOCK:
+        _QUOTA_COOLDOWN_UNTIL = 0.0
+        _QUOTA_NOTICE_LOGGED = False
+
+
+def should_log_quota_notice() -> bool:
+    global _QUOTA_COOLDOWN_UNTIL, _QUOTA_NOTICE_LOGGED
+    with _QUOTA_LOCK:
+        flag = not _QUOTA_NOTICE_LOGGED and is_quota_cooldown()
+        if flag:
+            _QUOTA_NOTICE_LOGGED = True
+        return flag
 
 
 def resolve_auth_diagnostics(env_path: str | None = None) -> dict[str, str]:
@@ -188,7 +272,12 @@ class LLMBrain:
         ))
 
     def _generate_with_backoff(self, *, contents, config, label: str = "Gemini"):
-        """Call generate_content with 2 short retries (0.8s, 1.8s) on 503/429."""
+        """Call generate_content with 2 short retries (0.8s, 1.8s) on 503/429.
+
+        A quota (429) error is NOT retried: it sets a cooldown (parsed
+        retryDelay, capped at 1800s) and logs a single clean notice, so Insane
+        stops hammering a quota-exhausted endpoint.
+        """
         delays = (0.8, 1.8)
         for attempt in range(len(delays) + 1):
             try:
@@ -198,14 +287,30 @@ class LLMBrain:
                     config=config,
                 )
             except Exception as exc:
+                if _is_quota_error(exc):
+                    set_quota_cooldown(exc=exc)
+                    if should_log_quota_notice():
+                        rem = int(round(get_quota_cooldown_remaining() / 60.0))
+                        print(
+                            f"[LLM] Gemini 429 quota exhausted — pausing cloud LLM "
+                            f"for {rem}m; local fallback active."
+                        )
+                    raise
                 if attempt < len(delays) and self._is_transient_error(exc):
                     delay = delays[attempt]
-                    print(f"[LLMBrain] {label} transient error, retrying in {delay:.1f}s: {exc}")
+                    print(
+                        f"[LLMBrain] {label} transient error, retrying in {delay:.1f}s: {exc}"
+                    )
                     time.sleep(delay)
                     continue
                 raise
 
     def _handle_gemini_error(self, context: str, exc: BaseException) -> None:
+        if _is_quota_error(exc):
+            # Quota exhaustion is handled by _generate_with_backoff
+            # (cooldown + single clean notice). Never log as "auth rejected".
+            self._quota_last_error = str(exc)
+            return
         if _is_auth_error(exc):
             self._auth_rejected = True
             self.available = False
@@ -224,6 +329,8 @@ class LLMBrain:
         Falls back gracefully if Gemini is not available.
         """
         if not self.available or self._auth_rejected or self.client is None:
+            return self._fallback(user_text)
+        if is_quota_cooldown():
             return self._fallback(user_text)
 
         prompt = COMMAND_ANALYSIS_PROMPT.format(user_text=user_text)
@@ -256,6 +363,8 @@ class LLMBrain:
         """Return {'display': str, 'speech': str, 'suggested_action': dict|None} for dual-script voice + actions."""
         self.last_suggested_action = None
         if not self.available or self._auth_rejected or self.client is None:
+            return None
+        if is_quota_cooldown():
             return None
         is_hi = str(lang or "").lower() in ("hinglish", "hi")
         try:
@@ -332,6 +441,8 @@ class LLMBrain:
         conversation_history: list of {"role": "user"/"model", "parts": [{"text": "..."}]}
         """
         if not self.available or self._auth_rejected or self.client is None:
+            return None
+        if is_quota_cooldown():
             return None
 
         try:

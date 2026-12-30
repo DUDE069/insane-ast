@@ -268,7 +268,7 @@ def test_listen_once_detects_speech_then_routes_gemini_transcript():
         captured["drain"] = (a, k)
         return True
 
-    def fake_transcribe(audio, sr):
+    def fake_transcribe(audio, sr, **kwargs):
         captured["samples"] = int(audio.size)
         return {"raw_text": "in saying close instagram window",
                 "english_text": "In saying, close instagram window",

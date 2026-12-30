@@ -14,6 +14,30 @@ from .safety import describe, needs_review
 
 import trace_logger
 
+
+def _cursor_pos() -> tuple[int, int] | None:
+    """Physical cursor (x, y) via Win32 GetCursorPos (stdlib ctypes).
+
+    None on non-Windows or when the cursor cannot be read.  Purely observational
+    — Insane never moves the mouse itself except as part of an explicit
+    user-issued GUI command.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+
+        class _POINT(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+        pt = _POINT()
+        if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+            return (int(pt.x), int(pt.y))
+    except Exception:
+        pass
+    return None
+
+
 VALID_MODES = {"dry_run", "guide", "drive"}
 _SIMPLE_FAST_ACTIONS = {"click", "double_click", "right_click", "type", "type_text",
                         "press_key", "press_keys", "hotkey", "press", "scroll"}
@@ -71,6 +95,23 @@ def scale_coordinates(
     real_x = max(0, min(screen_w - 1, int(round(float(x) * float(screen_w) / float(scaled_w)))))
     real_y = max(0, min(screen_h - 1, int(round(float(y) * float(screen_h) / float(scaled_h)))))
     return real_x, real_y
+
+
+def map_cropped_to_screen(
+    x: int | float | None,
+    y: int | float | None,
+    scaled_w: int,
+    scaled_h: int,
+    capture_w: int,
+    capture_h: int,
+    offset_x: int = 0,
+    offset_y: int = 0,
+) -> tuple[int | None, int | None]:
+    """Map cropped-window image coords cleanly back into global desktop screen coords."""
+    rel_x, rel_y = scale_coordinates(x, y, scaled_w, scaled_h, capture_w, capture_h)
+    if rel_x is None or rel_y is None:
+        return None, None
+    return int(offset_x) + int(rel_x), int(offset_y) + int(rel_y)
 
 
 def _match_uia_center(elements: list[dict[str, Any]], target_name: str | None) -> tuple[int, int] | None:
@@ -247,7 +288,10 @@ class DesktopEngine:
                  confirm_callback: Callable[[str], bool] | None = None,
                  status_callback: Callable[[str, str], None] | None = None,
                  require_confirmation: bool = True,
-                 settle_timeout: float = 2.0) -> None:
+                 settle_timeout: float = 2.0,
+                 use_uia_first: bool = True,
+                 use_cropped_vision: bool = True,
+                 show_preclick_ring: bool = True) -> None:
         if mode not in VALID_MODES:
             raise ValueError(f"mode must be one of {sorted(VALID_MODES)}")
         self.mode = mode
@@ -255,7 +299,19 @@ class DesktopEngine:
         self.status_callback = status_callback
         self.require_confirmation = require_confirmation
         self.settle_timeout = settle_timeout
+        self.use_uia_first = bool(use_uia_first)
+        self.use_cropped_vision = bool(use_cropped_vision)
+        self.show_preclick_ring = bool(show_preclick_ring)
         self.last_route = "smart"
+        self.last_tier = "uia"
+        self.uia_invoke_fn: Callable[..., dict[str, Any]] | None = None
+        self.cropped_capture_fn: Callable[[], tuple[Any, tuple[int, int, int, int] | None]] | None = None
+        self.overlay_flash_fn: Callable[[int, int, str], Any] | None = None
+        # Physical mouse yield guard: abort a multi-step GUI action if the user
+        # moves the cursor more than threshold pixels unexpectedly.
+        self._cursor_pos: tuple[int, int] | None = None
+        self._mouse_yield_threshold = 25
+        self._cursor_pos_fn = _cursor_pos
 
     def _set_status(self, state: str, text: str = "") -> None:
         if self.status_callback is not None:
@@ -359,6 +415,46 @@ class DesktopEngine:
         self._set_status("done", "")
         return result
 
+    def _flash_ring_if_enabled(self, x: int, y: int, label: str = "") -> None:
+        if not self.show_preclick_ring:
+            return
+        if self.overlay_flash_fn is not None:
+            try:
+                self.overlay_flash_fn(int(x), int(y), label)
+            except Exception:
+                pass
+            return
+        try:
+            from . import overlay
+            overlay.flash_pre_click_ring(int(x), int(y), label=label, duration=0.25)
+        except Exception:
+            pass
+
+    def _try_tier1_uia(self, action: str, step: dict[str, Any]) -> bool:
+        if not self.use_uia_first or step.get("force_mouse"):
+            return False
+        if action not in {"click", "type", "type_text"}:
+            return False
+        target = str(step.get("target") or step.get("control") or step.get("name") or "").strip()
+        if not target:
+            return False
+        invoker = self.uia_invoke_fn
+        if invoker is None:
+            try:
+                from .ui_reader import invoke_uia_control
+                invoker = invoke_uia_control
+            except Exception:
+                return False
+        try:
+            uia_act = "type" if action in {"type", "type_text"} else "invoke"
+            res = invoker(target, action=uia_act, text=str(step.get("text", "")))
+            if res and res.get("ok"):
+                self.last_tier = f"tier1:{res.get('method', 'uia')}"
+                return True
+        except Exception:
+            pass
+        return False
+
     def _drive(self, action: str, step: dict[str, Any]) -> None:
         """Lazy import input libraries only when actually driving."""
         if kill_switch.is_aborted():
@@ -377,15 +473,27 @@ class DesktopEngine:
                 raise FileNotFoundError(target)
             os.startfile(target)  # type: ignore[attr-defined]
             return
+        # Tier 1: Zero-mouse native UIA control invocation / value setting.
+        if self._try_tier1_uia(action, step):
+            return
+        self.last_tier = "tier3:mouse"
         import pyautogui
         if action == "click":
             if step.get("x") is not None and step.get("y") is not None:
-                pyautogui.click(int(step["x"]), int(step["y"]))
+                cx, cy = int(step["x"]), int(step["y"])
+                self._flash_ring_if_enabled(cx, cy, str(step.get("target") or ""))
+                if kill_switch.is_aborted():
+                    return
+                pyautogui.click(cx, cy)
             else:
                 raise ValueError("click requires x and y coordinates")
         elif action == "double_click":
             if step.get("x") is not None and step.get("y") is not None:
-                pyautogui.doubleClick(int(step["x"]), int(step["y"]))
+                cx, cy = int(step["x"]), int(step["y"])
+                self._flash_ring_if_enabled(cx, cy, str(step.get("target") or ""))
+                if kill_switch.is_aborted():
+                    return
+                pyautogui.doubleClick(cx, cy)
             else:
                 raise ValueError("double_click requires x and y coordinates")
         elif action == "right_click":
@@ -435,12 +543,36 @@ class DesktopEngine:
 
     def run_steps(self, steps: list[dict[str, Any]], max_steps: int = 20) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
+        self._cursor_pos = self._cursor_pos_fn()
+        mouse_yield = False
         for step in steps[:max(0, max_steps)]:
             if kill_switch.is_aborted():
                 results.append({"ok": False, "blocked": True, "reason": "kill switch active",
                                 "aborted": True})
                 break
+            # Physical Mouse Yield Guard: if the user moves the cursor more than
+            # the threshold unexpectedly, abort remaining steps and yield control.
+            pos = self._cursor_pos_fn()
+            if (
+                not mouse_yield
+                and self._cursor_pos is not None
+                and pos is not None
+            ):
+                dx = pos[0] - self._cursor_pos[0]
+                dy = pos[1] - self._cursor_pos[1]
+                if dx * dx + dy * dy > self._mouse_yield_threshold ** 2:
+                    print("[RESOURCE_GUARD] User mouse activity detected — yielding control")
+                    mouse_yield = True
+                    results.append({
+                        "ok": False, "blocked": True, "reason": "user mouse activity",
+                        "aborted": True, "mouse_yield": True,
+                    })
+                    break
+            self._cursor_pos = pos
             results.append(self.execute_step(step))
+            # Refresh baseline to our own (commanded) cursor position so a
+            # legitimate Insane-initiated move does not trigger a false abort.
+            self._cursor_pos = self._cursor_pos_fn()
         return results
 
     def run_vision_task(
@@ -485,9 +617,14 @@ class DesktopEngine:
                 pass
 
         cap_fn = screen_capture_fn
-        if cap_fn is None:
+        crop_cap_fn = self.cropped_capture_fn
+        if cap_fn is None and crop_cap_fn is None and self.use_cropped_vision:
+            from .screen_capture import capture_cropped_active_window
+            crop_cap_fn = capture_cropped_active_window
+        elif cap_fn is None:
             from .screen_capture import capture_screen
             cap_fn = capture_screen
+
         uia_fn = ui_reader_fn
         if uia_fn is None:
             from .ui_reader import inspect_active_window
@@ -497,6 +634,10 @@ class DesktopEngine:
         steps_limit = max(1, min(int(max_steps), 10))
         history: list[dict[str, Any]] = []
         reply_lang = "Roman Hinglish (ASCII script only)" if is_hi else "English"
+        self._cursor_pos = self._cursor_pos_fn()
+        prev_img = None
+        prev_uia_sig = None
+        skipped_unchanged = False
 
         for step_idx in range(1, steps_limit + 1):
             if kill_switch.is_aborted():
@@ -507,6 +648,30 @@ class DesktopEngine:
                     "speech": "Kill switch se task rok diya." if is_hi else "Task aborted by kill switch.",
                     "steps": history,
                 }
+
+            # Physical Mouse Yield Guard
+            pos = self._cursor_pos_fn()
+            if (
+                self._cursor_pos is not None
+                and pos is not None
+                and (pos[0] - self._cursor_pos[0]) ** 2
+                + (pos[1] - self._cursor_pos[1]) ** 2
+                > self._mouse_yield_threshold ** 2
+            ):
+                print("[RESOURCE_GUARD] User mouse activity detected — yielding control")
+                return {
+                    "ok": False,
+                    "action": "aborted",
+                    "aborted": True,
+                    "mouse_yield": True,
+                    "speech": (
+                        "Desktop automation rok diya — mouse hila."
+                        if is_hi
+                        else "Task aborted — mouse moved."
+                    ),
+                    "steps": history,
+                }
+            self._cursor_pos = pos
 
             self._set_status("acting", "Checking...")
             ui_elements: list[dict[str, Any]] = []
@@ -527,7 +692,31 @@ class DesktopEngine:
                         "center": [cx, cy],
                     })
 
-            img = cap_fn()
+            offset_x, offset_y = 0, 0
+            if crop_cap_fn is not None and screen_capture_fn is None:
+                img, crop_meta = crop_cap_fn()
+                if crop_meta is not None:
+                    offset_x, offset_y = int(crop_meta[0]), int(crop_meta[1])
+            else:
+                img = cap_fn() if cap_fn is not None else None
+
+            uia_sig = tuple((s.get("name", ""), tuple(s.get("center", []))) for s in ui_summary[:25])
+            if (
+                prev_img is not None
+                and img is not None
+                and not skipped_unchanged
+                and step_idx < steps_limit
+            ):
+                from .screen_capture import is_frame_unchanged
+                if is_frame_unchanged(prev_img, img) and uia_sig == prev_uia_sig:
+                    skipped_unchanged = True
+                    history.append({"step": step_idx, "action": "skip_unchanged_frame", "ok": True})
+                    time.sleep(0.35)
+                    continue
+            skipped_unchanged = False
+            prev_img = img
+            prev_uia_sig = uia_sig
+
             if img is not None:
                 jpeg_bytes, scaled_w, scaled_h, screen_w, screen_h = _encode_jpeg_for_vision(img)
             else:
@@ -593,7 +782,9 @@ class DesktopEngine:
 
             raw_x = plan.get("x")
             raw_y = plan.get("y")
-            real_x, real_y = scale_coordinates(raw_x, raw_y, scaled_w, scaled_h, screen_w, screen_h)
+            real_x, real_y = map_cropped_to_screen(
+                raw_x, raw_y, scaled_w, scaled_h, screen_w, screen_h, offset_x=offset_x, offset_y=offset_y
+            )
             if (real_x is None or real_y is None) and target_name:
                 uia_coords = _match_uia_center(ui_elements, target_name)
                 if uia_coords is not None:
@@ -617,6 +808,7 @@ class DesktopEngine:
 
             self._set_status("acting", (target_name or action or "Acting")[:12])
             exec_res = self.execute_step(step_dict)
+            self._cursor_pos = self._cursor_pos_fn()
             history.append({
                 "step": step_idx,
                 "action": action,
@@ -768,3 +960,94 @@ def execute_whatsapp_send(
         }
     except Exception as exc:
         return {"ok": False, "reason": str(exc)}
+
+
+def guide_target_on_screen(
+    target_query: str,
+    *,
+    lang: str = "en",
+    duration: float = 4.0,
+    ui_reader_fn: Callable[[], list[dict[str, Any]]] | None = None,
+    highlight_fn: Callable[..., dict[str, Any]] | None = None,
+    cropped_capture_fn: Callable[[], tuple[Any, tuple[int, int, int, int] | None]] | None = None,
+    plan_fn: Callable[[str, bytes | None], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Guide / Annotate mode: highlight target on screen with a click-through box WITHOUT clicking."""
+    needle = str(target_query or "").strip()
+    is_hi = str(lang or "").lower() in ("hi", "hinglish")
+    if not needle:
+        msg = "Bataiye screen par kaunsa button ya option dikhana hai?" if is_hi else "Tell me which control you want me to highlight."
+        return {"ok": False, "clicked": False, "speech": msg, "tts_text": msg}
+
+    uia_fn = ui_reader_fn
+    if uia_fn is None:
+        from .ui_reader import inspect_active_window
+        uia_fn = inspect_active_window
+    hl_fn = highlight_fn
+    if hl_fn is None:
+        from .overlay import highlight_target
+        hl_fn = highlight_target
+
+    elements = uia_fn() or []
+    matched_bbox = None
+    matched_name = needle
+    n_low = needle.lower()
+    for el in elements:
+        ename = str(el.get("name") or "").strip()
+        aid = str(el.get("automation_id") or "").strip()
+        if n_low in ename.lower() or (aid and n_low in aid.lower()):
+            bbox = el.get("bbox")
+            if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+                matched_bbox = list(bbox)
+                matched_name = ename or aid
+                if n_low == ename.lower() or n_low == aid.lower():
+                    break
+
+    # Tier 2 fallback: Cropped Vision locate-only (never clicks)
+    if matched_bbox is None:
+        cap_crop = cropped_capture_fn
+        if cap_crop is None:
+            from .screen_capture import capture_cropped_active_window
+            cap_crop = capture_cropped_active_window
+        planner = plan_fn or _default_vision_plan
+        try:
+            img, crop_meta = cap_crop()
+            if img is not None:
+                ox = int(crop_meta[0]) if crop_meta else 0
+                oy = int(crop_meta[1]) if crop_meta else 0
+                jpeg_bytes, sw, sh, cw, ch = _encode_jpeg_for_vision(img)
+                prompt = (
+                    f"LOCATE ONLY (do NOT execute any action): find the UI element '{needle}' "
+                    "and return its center in JSON keys x, y, target_name."
+                )
+                plan = planner(prompt, jpeg_bytes) or {}
+                rx, ry = map_cropped_to_screen(plan.get("x"), plan.get("y"), sw, sh, cw, ch, offset_x=ox, offset_y=oy)
+                if rx is not None and ry is not None:
+                    matched_bbox = [rx - 22, ry - 22, rx + 22, ry + 22]
+                    matched_name = str(plan.get("target_name") or needle)
+        except Exception:
+            pass
+
+    if matched_bbox is None:
+        disp = (
+            f"Abhi screen par '{needle}' clear dikh nahi raha hai Ariyan."
+            if is_hi else f"I couldn't find '{needle}' on the active window right now."
+        )
+        tts_txt = f"अभी स्क्रीन पर {needle} साफ दिख नहीं रहा है।" if is_hi else disp
+        return {"ok": False, "clicked": False, "speech": disp, "tts_text": tts_txt}
+
+    hl_res = hl_fn(matched_bbox, caption=f"Click: {matched_name}"[:42], duration=duration, blocking=False)
+    disp = (
+        f"Woh raha '{matched_name}', maine screen par highlight kar diya hai."
+        if is_hi else f"There is {matched_name} — I highlighted it on your screen."
+    )
+    tts_txt = f"वह रहा {matched_name}, मैंने स्क्रीन पर हाईलाइट कर दिया है।" if is_hi else disp
+    return {
+        "ok": True,
+        "clicked": False,
+        "target": matched_name,
+        "bbox": matched_bbox,
+        "overlay": hl_res,
+        "speech": disp,
+        "tts_text": tts_txt,
+    }

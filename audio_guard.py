@@ -254,8 +254,17 @@ def classify_speaker_bleed(
     has_live_partial: bool = False,
     voiced_p90: float | None = None,
     bleed_baseline: float = 0.0,
+    max_spk: float | None = None,
+    is_ptt: bool = False,
 ) -> dict[str, Any]:
-    """Classify whether captured mic envelope is speaker bleed vs real near-field speech."""
+    """Classify whether captured mic envelope is speaker bleed vs real near-field speech.
+
+    Loud-media circuit breaker (Phase 2): during sustained loud playback
+    (max_spk >= 0.16, smart mode, not Push-to-Talk), only allow a near-field
+    voice burst that is clearly above the bleed baseline AND uncorrelated with
+    the speaker envelope. Everything else is blocked before STT/Whisper with
+    reason ``loud_media_bleed``.
+    """
     eff_mode = (mode or get_speaker_echo_mode()).strip().lower()
     n = min(len(mic_env), len(spk_env))
     if eff_mode == "off" or n == 0:
@@ -291,15 +300,37 @@ def classify_speaker_bleed(
     s_act = [p[1] for p in pairs]
     spk_on = [s for s in s_act if s >= 0.012]
     active_fraction = len(spk_on) / float(len(s_act))
-    max_spk = max(s_act)
+    max_spk_env = max(s_act)
     corr = pearson_correlation(m_act, s_act)
     mic_med = _median(m_act)
     spk_med = _median(spk_on) if spk_on else 0.0
     eff_p90 = float(voiced_p90) if voiced_p90 is not None else compute_voiced_p90(m_act)
     eff_baseline = max(0.0, float(bleed_baseline or 0.0))
 
+    effective_max_spk = (
+        float(max_spk) if max_spk is not None else float(max_spk_env)
+    )
+
+    # Loud-media circuit breaker (Phase 2): during sustained loud playback
+    # (max_spk >= 0.16, smart mode, not Push-to-Talk), only allow a near-field
+    # voice burst that is clearly above the bleed baseline AND uncorrelated with
+    # the speaker envelope. Everything else is blocked before STT/Whisper.
+    if effective_max_spk >= 0.16 and not is_ptt and eff_mode == "smart":
+        p90_floor = max(0.012, eff_baseline * 3.5)
+        if not (eff_p90 >= p90_floor and corr < 0.30):
+            return {
+                "is_bleed": True,
+                "reason": "loud_media_bleed",
+                "active_fraction": active_fraction,
+                "corr": corr,
+                "mic_med": mic_med,
+                "spk_med": spk_med,
+                "voiced_p90": eff_p90,
+                "bleed_baseline": eff_baseline,
+            }
+
     if eff_mode == "strict":
-        if active_fraction >= 0.40 and max_spk >= 0.018:
+        if active_fraction >= 0.40 and max_spk_env >= 0.018:
             return {
                 "is_bleed": True,
                 "reason": "strict_speaker_active",
@@ -373,3 +404,28 @@ def classify_speaker_bleed(
         "voiced_p90": eff_p90,
         "bleed_baseline": eff_baseline,
     }
+
+
+def is_loud_media_bleed(
+    *,
+    max_spk: float,
+    is_ptt: bool = False,
+    voiced_p90: float = 0.0,
+    bleed_baseline: float = 0.0,
+    corr: float = 0.0,
+    mode: str | None = None,
+) -> bool:
+    """Convenience predicate for the loud-media circuit breaker.
+
+    Returns True when the capture should be blocked as ``loud_media_bleed``:
+    max_spk >= 0.16, smart mode, not Push-to-Talk, and the near-field voice
+    burst is NOT clearly above the bleed baseline AND uncorrelated with the
+    speaker envelope.
+    """
+    eff_mode = (mode or get_speaker_echo_mode()).strip().lower()
+    if eff_mode != "smart" or is_ptt:
+        return False
+    if max_spk < 0.16:
+        return False
+    p90_floor = max(0.012, float(bleed_baseline or 0.0) * 3.5)
+    return not (voiced_p90 >= p90_floor and corr < 0.30)

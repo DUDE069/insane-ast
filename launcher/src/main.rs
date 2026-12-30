@@ -11,11 +11,11 @@ use process_mgr::{
     sync_run_registry, terminate_process_by_pid, trim_working_set, ChildJobGuard, RestartDecision,
     RestartPolicy, SingleInstanceGuard, SINGLE_INSTANCE_MUTEX_NAME,
 };
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -38,16 +38,18 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
-    LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage,
-    BS_OWNERDRAW, CREATESTRUCTW, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWL_USERDATA,
-    IDC_ARROW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXSCREEN,
-    SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW,
-    WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
+    AppendMenuW, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW,
+    GetParent, GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, LoadIconW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, BS_OWNERDRAW,
+    CREATESTRUCTW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_WNDPROC,
+    GWL_USERDATA, IDC_ARROW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RIGHTBUTTON, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW, WNDPROC, WS_BORDER, WS_CHILD,
+    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -78,9 +80,32 @@ const ID_BTN_OPEN_BATTERY: i32 = 2004;
 const ID_BTN_CLEAR_LOG: i32 = 2005;
 const ID_BTN_COPY_LOG: i32 = 2006;
 const ID_BTN_HIDE_TRAY: i32 = 2007;
+const ID_BTN_CMD_SEND: i32 = 2008;
 const ID_EDIT_LOG: i32 = 2100;
+const ID_EDIT_CMD_INPUT: i32 = 2101;
 
 const HEADER_HEIGHT: i32 = 94;
+const INPUT_BAR_HEIGHT: i32 = 42;
+const EM_SETCUEBANNER: u32 = 0x1501;
+
+static ORIG_CMD_EDIT_PROC: AtomicIsize = AtomicIsize::new(0);
+
+pub fn format_stdin_command_line(raw: &str) -> Option<String> {
+    let normalized = raw.replace(['\r', '\n'], " ");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let body = if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("cmd:") {
+        trimmed[4..].trim()
+    } else {
+        trimmed
+    };
+    if body.is_empty() {
+        return None;
+    }
+    Some(format!("CMD:{body}\n"))
+}
 
 fn rgb(r: u8, g: u8, b: u8) -> windows::Win32::Foundation::COLORREF {
     windows::Win32::Foundation::COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
@@ -125,6 +150,7 @@ struct Orchestrator {
     restart_requested: AtomicBool,
     suite_exit_requested: AtomicBool,
     active_child: Mutex<Option<Child>>,
+    active_stdin: Mutex<Option<ChildStdin>>,
     job_guard: Option<ChildJobGuard>,
     wake_supervisor: (Mutex<bool>, Condvar),
     owned_notch_pid: AtomicU32,
@@ -161,6 +187,7 @@ impl Orchestrator {
             restart_requested: AtomicBool::new(false),
             suite_exit_requested: AtomicBool::new(false),
             active_child: Mutex::new(None),
+            active_stdin: Mutex::new(None),
             job_guard: ChildJobGuard::new(),
             wake_supervisor: (Mutex::new(false), Condvar::new()),
             owned_notch_pid: AtomicU32::new(0),
@@ -257,6 +284,9 @@ impl Orchestrator {
     }
 
     fn kill_assistant_child(&self) {
+        if let Ok(mut sin) = self.active_stdin.lock() {
+            *sin = None;
+        }
         if let Ok(mut guard) = self.active_child.lock() {
             if let Some(mut child) = guard.take() {
                 let _ = child.kill();
@@ -265,6 +295,31 @@ impl Orchestrator {
         }
         self.assistant_running.store(false, Ordering::Release);
         self.assistant_pid.store(0, Ordering::Release);
+    }
+
+    fn send_text_command(&self, raw: &str) -> bool {
+        let Some(payload) = format_stdin_command_line(raw) else {
+            return false;
+        };
+        let display = payload.strip_prefix("CMD:").unwrap_or(&payload).trim().to_string();
+        let mut sent = false;
+        if let Ok(mut guard) = self.active_stdin.lock() {
+            if let Some(ref mut stdin) = *guard {
+                if stdin.write_all(payload.as_bytes()).is_ok() && stdin.flush().is_ok() {
+                    sent = true;
+                } else {
+                    *guard = None;
+                }
+            }
+        }
+        if sent {
+            self.append_launcher_log(&format!("[TEXT_CMD] > {display}"));
+        } else {
+            self.append_launcher_log(
+                "[ORCHESTRATOR] Assistant is stopped — start it before sending text commands.",
+            );
+        }
+        sent
     }
 
     fn request_start_assistant(&self) {
@@ -493,7 +548,8 @@ fn run_supervisor_loop(orch: Arc<Orchestrator>) {
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("AUTO_LAUNCH_NOTCH", "false")
             .env("INSANE_LAUNCHER_MANAGED", "1")
-            .stdin(Stdio::null())
+            .env("INSANE_STDIN_COMMANDS", "1")
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW);
@@ -514,6 +570,11 @@ fn run_supervisor_loop(orch: Arc<Orchestrator>) {
                 orch.refresh_status_snapshot();
                 orch.notify_ui(WM_APP_STATE_CHANGED);
 
+                if let Some(stdin) = child.stdin.take() {
+                    if let Ok(mut slot) = orch.active_stdin.lock() {
+                        *slot = Some(stdin);
+                    }
+                }
                 if let Some(stdout) = child.stdout.take() {
                     spawn_pipe_reader(stdout, Arc::clone(&orch));
                 }
@@ -560,6 +621,9 @@ fn run_supervisor_loop(orch: Arc<Orchestrator>) {
 
                 orch.assistant_running.store(false, Ordering::Release);
                 orch.assistant_pid.store(0, Ordering::Release);
+                if let Ok(mut slot) = orch.active_stdin.lock() {
+                    *slot = None;
+                }
                 orch.refresh_status_snapshot();
 
                 if orch.suite_exit_requested.load(Ordering::Acquire) {
@@ -616,8 +680,60 @@ struct UiControls {
     hfont_mono: HFONT,
     brush_bg: HBRUSH,
     brush_edit: HBRUSH,
+    brush_input: HBRUSH,
     edit_log: HWND,
+    edit_cmd: HWND,
+    btn_send: HWND,
     buttons: [(i32, &'static str); 7],
+}
+
+fn submit_command_input(hwnd: HWND, orch: &Orchestrator) {
+    unsafe {
+        let ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWL_USERDATA);
+        if ptr == 0 {
+            return;
+        }
+        let ui = &*(ptr as *const UiControls);
+        let len = GetWindowTextLengthW(ui.edit_cmd);
+        if len <= 0 {
+            return;
+        }
+        let mut buf = vec![0u16; (len as usize) + 2];
+        let copied = GetWindowTextW(ui.edit_cmd, &mut buf);
+        let text = String::from_utf16_lossy(&buf[..copied as usize]);
+        let empty = to_wide("");
+        let _ = SetWindowTextW(ui.edit_cmd, PCWSTR(empty.as_ptr()));
+        orch.send_text_command(&text);
+        sync_log_edit_control(hwnd, orch, true);
+    }
+}
+
+unsafe extern "system" fn cmd_edit_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_KEYDOWN && wparam.0 == 0x0D {
+        if let Some(orch) = ORCH.get() {
+            if let Ok(parent) = GetParent(hwnd) {
+                submit_command_input(parent, orch);
+            }
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_CHAR && wparam.0 == 0x0D {
+        return LRESULT(0);
+    }
+    let orig_ptr = ORIG_CMD_EDIT_PROC.load(Ordering::Acquire);
+    if orig_ptr != 0 {
+        let prev_proc: WNDPROC = Some(std::mem::transmute::<
+            isize,
+            unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+        >(orig_ptr));
+        return CallWindowProcW(prev_proc, hwnd, msg, wparam, lparam);
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 fn copy_text_to_clipboard(hwnd: HWND, text: &str) {
@@ -919,6 +1035,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             );
             let brush_bg = CreateSolidBrush(rgb(18, 23, 34));
             let brush_edit = CreateSolidBrush(rgb(11, 14, 20));
+            let brush_input = CreateSolidBrush(rgb(20, 27, 40));
 
             let buttons: [(i32, &'static str); 7] = [
                 (ID_BTN_START_STOP, "Stop"),
@@ -979,13 +1096,69 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             .unwrap_or_default();
             let _ = SendMessageW(edit_log, windows::Win32::UI::WindowsAndMessaging::WM_SETFONT, WPARAM(hfont_mono.0 as usize), LPARAM(1));
 
+            let edit_cmd = CreateWindowExW(
+                Default::default(),
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_BORDER
+                    | WS_TABSTOP
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                12,
+                480,
+                750,
+                30,
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::HMENU(ID_EDIT_CMD_INPUT as isize as *mut _),
+                cs.hInstance,
+                None,
+            )
+            .unwrap_or_default();
+            let _ = SendMessageW(
+                edit_cmd,
+                windows::Win32::UI::WindowsAndMessaging::WM_SETFONT,
+                WPARAM(hfont_ui.0 as usize),
+                LPARAM(1),
+            );
+            let cue = to_wide("Type a command (e.g. battery status, down the volume, y) and press Enter...");
+            let _ = SendMessageW(edit_cmd, EM_SETCUEBANNER, WPARAM(1), LPARAM(cue.as_ptr() as isize));
+            let orig_proc = SetWindowLongPtrW(edit_cmd, GWLP_WNDPROC, cmd_edit_proc as *const () as isize);
+            ORIG_CMD_EDIT_PROC.store(orig_proc, Ordering::Release);
+
+            let btn_lbl = to_wide("Send");
+            let btn_send = CreateWindowExW(
+                Default::default(),
+                w!("BUTTON"),
+                PCWSTR(btn_lbl.as_ptr()),
+                WS_CHILD | WS_VISIBLE | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_OWNERDRAW as u32),
+                770,
+                480,
+                84,
+                30,
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::HMENU(ID_BTN_CMD_SEND as isize as *mut _),
+                cs.hInstance,
+                None,
+            )
+            .unwrap_or_default();
+            let _ = SendMessageW(
+                btn_send,
+                windows::Win32::UI::WindowsAndMessaging::WM_SETFONT,
+                WPARAM(hfont_ui.0 as usize),
+                LPARAM(1),
+            );
+
             let ui = Box::new(UiControls {
                 hfont_ui,
                 hfont_bold,
                 hfont_mono,
                 brush_bg,
                 brush_edit,
+                brush_input,
                 edit_log,
+                edit_cmd,
+                btn_send,
                 buttons,
             });
             windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
@@ -1007,12 +1180,32 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let ui = &*(ptr as *const UiControls);
                 let mut rc = RECT::default();
                 let _ = GetClientRect(hwnd, &mut rc);
+                let log_h = (rc.bottom - HEADER_HEIGHT - INPUT_BAR_HEIGHT - 16).max(80);
                 let _ = windows::Win32::UI::WindowsAndMessaging::MoveWindow(
                     ui.edit_log,
                     12,
                     HEADER_HEIGHT + 8,
                     (rc.right - 24).max(100),
-                    (rc.bottom - HEADER_HEIGHT - 20).max(80),
+                    log_h,
+                    true,
+                );
+                let input_y = (rc.bottom - INPUT_BAR_HEIGHT + 2).max(HEADER_HEIGHT + 92);
+                let send_w = 82;
+                let input_w = (rc.right - 24 - send_w - 8).max(120);
+                let _ = windows::Win32::UI::WindowsAndMessaging::MoveWindow(
+                    ui.edit_cmd,
+                    12,
+                    input_y,
+                    input_w,
+                    30,
+                    true,
+                );
+                let _ = windows::Win32::UI::WindowsAndMessaging::MoveWindow(
+                    ui.btn_send,
+                    12 + input_w + 8,
+                    input_y,
+                    send_w,
+                    30,
                     true,
                 );
             }
@@ -1038,19 +1231,33 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_CTLCOLOREDIT => {
+            let ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWL_USERDATA);
+            if ptr != 0 {
+                let ui = &*(ptr as *const UiControls);
+                let hdc = HDC(wparam.0 as *mut _);
+                SetTextColor(hdc, rgb(241, 245, 249));
+                SetBkColor(hdc, rgb(20, 27, 40));
+                return LRESULT(ui.brush_input.0 as isize);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_DRAWITEM => {
             let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
             let ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWL_USERDATA);
-            if ptr != 0 && dis.CtlID >= ID_BTN_START_STOP as u32 && dis.CtlID <= ID_BTN_HIDE_TRAY as u32 {
+            if ptr != 0 && dis.CtlID >= ID_BTN_START_STOP as u32 && dis.CtlID <= ID_BTN_CMD_SEND as u32 {
                 let ui = &*(ptr as *const UiControls);
                 let id = dis.CtlID as i32;
-                let mut text = ui
-                    .buttons
-                    .iter()
-                    .find(|(bid, _)| *bid == id)
-                    .map(|(_, l)| *l)
-                    .unwrap_or("")
-                    .to_string();
+                let mut text = if id == ID_BTN_CMD_SEND {
+                    "Send".to_string()
+                } else {
+                    ui.buttons
+                        .iter()
+                        .find(|(bid, _)| *bid == id)
+                        .map(|(_, l)| *l)
+                        .unwrap_or("")
+                        .to_string()
+                };
                 if id == ID_BTN_START_STOP {
                     text = if orch.assistant_running.load(Ordering::Acquire) {
                         "Stop".to_string()
@@ -1059,7 +1266,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     };
                 }
                 let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
-                let (bg, border) = if id == ID_BTN_START_STOP && !orch.assistant_running.load(Ordering::Acquire) {
+                let (bg, border) = if id == ID_BTN_CMD_SEND {
+                    if pressed { (rgb(14, 116, 144), rgb(34, 211, 238)) } else { (rgb(14, 86, 112), rgb(34, 211, 238)) }
+                } else if id == ID_BTN_START_STOP && !orch.assistant_running.load(Ordering::Acquire) {
                     if pressed { (rgb(16, 125, 85), rgb(52, 211, 153)) } else { (rgb(18, 92, 66), rgb(52, 211, 153)) }
                 } else if pressed {
                     (rgb(45, 55, 72), rgb(56, 189, 248))
@@ -1233,6 +1442,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     ID_BTN_HIDE_TRAY => {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     }
+                    ID_BTN_CMD_SEND => {
+                        submit_command_input(hwnd, orch);
+                    }
                     _ => {}
                 },
             }
@@ -1253,6 +1465,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let _ = DeleteObject(ui.hfont_mono);
                 let _ = DeleteObject(ui.brush_bg);
                 let _ = DeleteObject(ui.brush_edit);
+                let _ = DeleteObject(ui.brush_input);
                 windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, GWL_USERDATA, 0);
             }
             PostQuitMessage(0);
@@ -1357,5 +1570,25 @@ fn main() {
     orch.shutdown_assistant_only();
     if let Some(h) = supervisor_handle {
         let _ = h.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_stdin_command_line;
+
+    #[test]
+    fn test_format_stdin_command_line() {
+        assert_eq!(format_stdin_command_line(""), None);
+        assert_eq!(format_stdin_command_line("   \r\n  "), None);
+        assert_eq!(format_stdin_command_line("CMD:   "), None);
+        assert_eq!(
+            format_stdin_command_line("  down the volume \r\n"),
+            Some("CMD:down the volume\n".to_string())
+        );
+        assert_eq!(
+            format_stdin_command_line("CMD:battery status"),
+            Some("CMD:battery status\n".to_string())
+        );
     }
 }
