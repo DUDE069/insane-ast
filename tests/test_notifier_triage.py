@@ -118,7 +118,7 @@ def test_parse_toast_xml_and_wpndatabase_flow() -> None:
                 assert notch_msgs[-1].startswith("WA:") and len(notch_msgs[-1]) <= 12
 
                 # 2) Duplicate WhatsApp toast with DIFFERENT Notification.Id within 15s -> suppressed
-                fake_clock[0] += 5.0
+                fake_clock[0] += 9.0
                 conn.execute(
                     "INSERT INTO Notification (Id, HandlerId, Type, Payload, ArrivalTime) VALUES (?, ?, ?, ?, ?)",
                     (13, 1, "toast", _make_toast_xml("KV Goalpara", "Practice timing updated"), 205),
@@ -127,8 +127,10 @@ def test_parse_toast_xml_and_wpndatabase_flow() -> None:
                 listener.poll_once()
                 assert len(spoken) == 1, f"Expected 15s dedup, got: {spoken}"
 
-                # 3) After 15s expires, same content speaks again
-                fake_clock[0] += 16.0
+                # 3) After both the 15s general dedup and the 30s WhatsApp dedup windows expire,
+                #    same content speaks again. Clock: 1009 + 22 = 1031 (31s since first at 1000),
+                #    which is also past the 8s speech rate limit.
+                fake_clock[0] += 22.0
                 conn.execute(
                     "INSERT INTO Notification (Id, HandlerId, Type, Payload, ArrivalTime) VALUES (?, ?, ?, ?, ?)",
                     (14, 1, "toast", _make_toast_xml("KV Goalpara", "Practice timing updated"), 221),
@@ -137,7 +139,8 @@ def test_parse_toast_xml_and_wpndatabase_flow() -> None:
                 listener.poll_once()
                 assert len(spoken) == 2
 
-                # 4) Coding Agent completion toast
+                # 4) Coding Agent completion toast (distinct alert: advance past 8s speech rate limit)
+                fake_clock[0] += 9.0
                 conn.execute(
                     "INSERT INTO Notification (Id, HandlerId, Type, Payload, ArrivalTime) VALUES (?, ?, ?, ?, ?)",
                     (15, 3, "toast", _make_toast_xml("Antigravity", "Build and tests finished"), 225),
@@ -148,7 +151,8 @@ def test_parse_toast_xml_and_wpndatabase_flow() -> None:
                 assert spoken[-1] == "Tumhare coding agent ka kaam complete ho gaya hai, check karna hai?"
                 assert notch_msgs[-1] == "Coder Done" and len(notch_msgs[-1]) <= 12
 
-                # 5) Instagram reel like toast
+                # 5) Instagram reel like toast (distinct alert: advance past 8s speech rate limit)
+                fake_clock[0] += 9.0
                 conn.execute(
                     "INSERT INTO Notification (Id, HandlerId, Type, Payload, ArrivalTime) VALUES (?, ?, ?, ?, ?)",
                     (16, 2, "toast", _make_toast_xml("alex_07", "liked your reel"), 230),
@@ -170,6 +174,43 @@ def test_parse_toast_xml_and_wpndatabase_flow() -> None:
                 listener.stop()
         finally:
             conn.close()
+
+
+def test_duplicate_generic_whatsapp_summary_suppressed_within_30s() -> None:
+    """Duplicate generic 'WhatsApp' summary toast within 30s is deduped (1 spoken, not 2)."""
+    spoken: list[str] = []
+    fake_clock = [1000.0]
+    listener = nt.NotificationTriageListener(
+        speak_fn=spoken.append,
+        require_bluetooth=False,
+        language="hinglish",
+        clock_fn=lambda: fake_clock[0],
+        dedup_window_sec=15.0,
+    )
+    try:
+        first = listener.ingest_notification(
+            "WhatsApp",
+            "WhatsApp",
+            "KV Goalpara: Practice timing updated",
+            notif_id=1,
+        )
+        assert first["spoken"] is True
+        assert len(spoken) == 1
+
+        # Past the 15s general dedup and 8s speech rate limit, but still inside
+        # the 30s WhatsApp dedup window -> duplicate must be suppressed.
+        fake_clock[0] += 16.0
+        second = listener.ingest_notification(
+            "WhatsApp",
+            "WhatsApp",
+            "KV Goalpara: Practice timing updated",
+            notif_id=2,
+        )
+        assert second["category"] == "duplicate"
+        assert second["speak"] is False
+        assert len(spoken) == 1, f"Expected 30s WhatsApp dedup (1 spoken), got: {spoken}"
+    finally:
+        listener.stop()
 
 
 def test_ring_buffer_and_voice_recall_commands() -> None:
@@ -240,6 +281,7 @@ def test_env_defaults_for_triage() -> None:
 
 def main() -> int:
     test_parse_toast_xml_and_wpndatabase_flow()
+    test_duplicate_generic_whatsapp_summary_suppressed_within_30s()
     test_ring_buffer_and_voice_recall_commands()
     test_env_defaults_for_triage()
     print("[PASS] test_notifier_triage: all wpndatabase/Hinglish/dedup/recall tests passed.")

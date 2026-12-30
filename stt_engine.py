@@ -36,6 +36,9 @@ DEFAULT_STT_PROVIDER = "gemini"
 DEFAULT_GEMINI_STT_MODEL = "gemini-3.5-flash-lite"
 GEMINI_STT_MODEL = DEFAULT_GEMINI_STT_MODEL
 GEMINI_STT_TIMEOUT_SECONDS = 10.0
+# Hard cap on Gemini STT network wait so slow cloud calls never stall the
+# 8-11s fallback window (keeps local Whisper fallback snappy).
+_MAX_GEMINI_STT_TIMEOUT_SECONDS = 4.5
 ECHO_COOLDOWN_SECONDS = 0.65
 
 DEFAULT_LIVE_TRANSCRIPT_MODE = "gemini_chunked"
@@ -188,6 +191,18 @@ def should_log_stt_quota_notice() -> bool:
         if flag:
             _STT_429_NOTICE_LOGGED = True
         return flag
+
+
+def _note_quota_exhausted(exc: BaseException) -> None:
+    """Set the 429 cooldown and print one clean notice (never an auth log)."""
+    if not is_stt_in_cooldown():
+        set_stt_quota_cooldown(exc=exc)
+    if should_log_stt_quota_notice():
+        rem = int(round(get_stt_cooldown_remaining() / 60.0))
+        print(
+            f"[STT] Gemini 429 quota exhausted — pausing cloud STT "
+            f"for {rem}m; Push-to-Talk uses capped local Whisper."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -402,6 +417,10 @@ def classify_auth_token(token: str | None) -> str:
 
 
 def _is_auth_error(exc: BaseException) -> bool:
+    # A quota / 429 error is NEVER an auth rejection, even if its message
+    # happens to contain a numeric token like "401".
+    if _is_quota_error(exc):
+        return False
     msg = str(exc or "").lower()
     return any(
         tok in msg
@@ -464,7 +483,16 @@ def _get_gemini_client(api_key: str):
             client = genai.Client(
                 api_key=clean_key,
                 http_options=types.HttpOptions(
-                    timeout=max(10000, int(GEMINI_STT_TIMEOUT_SECONDS * 1000))
+                    timeout=max(
+                        1000,
+                        int(
+                            min(
+                                GEMINI_STT_TIMEOUT_SECONDS,
+                                _MAX_GEMINI_STT_TIMEOUT_SECONDS,
+                            )
+                            * 1000
+                        ),
+                    )
                 ),
             )
         except Exception:
@@ -606,13 +634,7 @@ def _call_gemini_stt(wav_bytes: bytes) -> str:
             if _is_quota_error(exc):
                 # Quota exhaustion: set cooldown, log one clean notice, never
                 # mark as auth rejected, and do not retry blindly.
-                set_stt_quota_cooldown(exc=exc)
-                if should_log_stt_quota_notice():
-                    rem = int(round(get_stt_cooldown_remaining() / 60.0))
-                    print(
-                        f"[STT] Gemini 429 quota exhausted — pausing cloud STT "
-                        f"for {rem}m; Push-to-Talk uses capped local Whisper."
-                    )
+                _note_quota_exhausted(exc)
                 raise
             if _is_auth_error(exc) or not _is_transient_api_error(exc):
                 raise
@@ -638,7 +660,7 @@ def transcribe_with_gemini(audio_np, sample_rate: int = 16000,
                 "GEMINI_STT_TIMEOUT_SECONDS", str(GEMINI_STT_TIMEOUT_SECONDS)))
         except Exception:
             timeout = GEMINI_STT_TIMEOUT_SECONDS
-    timeout = max(0.5, min(12.0, float(timeout)))
+    timeout = max(0.5, min(_MAX_GEMINI_STT_TIMEOUT_SECONDS, float(timeout)))
     wav_bytes = encode_wav_pcm16(audio_np, sample_rate)
     box: dict = {}
 
@@ -896,13 +918,18 @@ def transcribe_audio(audio_np, sample_rate: int = 16000,
                 f"({get_stt_cooldown_remaining():.0f}s remaining)"
             )
         else:
+            print("[STT] Transcribing (gemini)...", flush=True)
             try:
                 return transcribe_with_gemini(audio_np, sample_rate)
             except _GeminiQuotaCooldownError as exc:
                 gemini_error = str(exc)
             except Exception as exc:
                 gemini_error = f"{type(exc).__name__}: {exc}"
-                if _is_auth_error(exc):
+                if _is_quota_error(exc):
+                    # 429 / RESOURCE_EXHAUSTED: ensure the cooldown is set
+                    # cleanly and never mislog it as "Gemini auth rejected".
+                    _note_quota_exhausted(exc)
+                elif _is_auth_error(exc):
                     _gemini_auth_rejected = True
                     _gemini_auth_reason = gemini_error
                     print(
@@ -943,6 +970,12 @@ def transcribe_audio(audio_np, sample_rate: int = 16000,
             "fallback": False, "whisper_skipped": True,
         }
 
+    if gemini_error:
+        print(
+            f"[STT] Fallback -> whisper ({get_whisper_model_name()}, "
+            f"{WHISPER_COMPUTE_TYPE})...",
+            flush=True,
+        )
     try:
         result = transcribe_with_whisper(audio_np, sample_rate)
     except Exception as w_exc:
@@ -988,7 +1021,7 @@ WAKE_WORD_VARIANTS = (
     "इंसेन", "इनसेन", "इन्सेन", "इन सेन",
 )
 
-_GREETING_PREFIXES = ("hey", "ok", "okay", "yo", "hi", "hello", "arre", "arey", "o")
+_GREETING_PREFIXES = ("hey", "ok", "okay", "yo", "hi", "hello", "arre", "arey", "suno", "o")
 _VARIANTS_BY_LENGTH = tuple(sorted(set(WAKE_WORD_VARIANTS), key=len, reverse=True))
 
 

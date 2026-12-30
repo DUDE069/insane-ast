@@ -6,6 +6,20 @@ import atexit
 import trace_logger
 import resource_guard
 
+
+def _enable_line_buffered_console() -> None:
+    """Stream every console log line immediately (guarded for non-TTY/embedded)."""
+    for _stream_name in ("stdout", "stderr"):
+        try:
+            _stream = getattr(_sys, _stream_name, None)
+            if _stream is not None and hasattr(_stream, "reconfigure"):
+                _stream.reconfigure(line_buffering=True)
+        except Exception:
+            pass
+
+
+_enable_line_buffered_console()
+
 if __name__ == "__main__":
     _sys.modules.setdefault("ai_assistant", _sys.modules["__main__"])
 
@@ -20,6 +34,7 @@ load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"), ov
 import subprocess
 import psutil
 import time
+_REAL_TIME_SLEEP = time.sleep
 import random
 import winsound
 import sounddevice as sd
@@ -399,6 +414,16 @@ def terminate_live_transcript(stream=None) -> None:
                 pass
 
 
+def _mic_console(msg: str) -> None:
+    """Immediate flushed console status line for live voice capture turns."""
+    terminate_live_transcript()
+    try:
+        with _live_line_lock:
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
+    except Exception:
+        pass
+
+
 def log(tag: str, msg: str):
     line = f"[{datetime.now().strftime('%H:%M:%S')}] {tag.ljust(8)} {msg}"
     terminate_live_transcript()
@@ -440,6 +465,100 @@ def set_system_volume_raw(percent: int):
 
 # ========= TTS (two-tier: edge-tts neural primary + SAPI5 worker fallback in tts_engine.py) =========
 _tts_call_lock = threading.Lock()
+_tts_state_lock = threading.Lock()
+_tts_token = 0
+_TTS_PLAY_POLL_S = 0.05
+_TTS_BARGE_CHUNK_CHARS = 60
+
+
+def _current_tts_token() -> int:
+    with _tts_state_lock:
+        return _tts_token
+
+
+def _stop_active_mci_playback() -> None:
+    """Best-effort stop of any currently playing winmm MCI TTS alias."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        import tts_engine as _te
+    except Exception:
+        return
+    try:
+        counter = int(getattr(_te, "_mci_counter", 0) or 0)
+    except Exception:
+        counter = 0
+    if counter <= 0:
+        return
+    try:
+        winmm = ctypes.windll.winmm
+        buf = ctypes.create_unicode_buffer(256)
+    except Exception:
+        return
+    pid = os.getpid()
+    for n in range(max(1, counter - 7), counter + 1):
+        try:
+            winmm.mciSendStringW(f"stop insane_tts_{pid}_{n}", buf, 256, 0)
+        except Exception:
+            pass
+
+
+def _interrupt_active_tts() -> None:
+    """Barge-in: stop ongoing TTS immediately and release waiting speakers."""
+    global _tts_token
+    with _tts_state_lock:
+        _tts_token += 1
+    _stop_active_mci_playback()
+
+
+def _speak_chunk_interruptible(
+    chunk: str,
+    chunk_tts: str | None,
+    my_token: int,
+    on_playback_start,
+    lang: str | None,
+) -> bool:
+    """Play one <=~75-char TTS chunk on a cancellable worker; False on barge-in."""
+    import tts_engine
+
+    done = threading.Event()
+    box: dict[str, object] = {}
+
+    def _job() -> None:
+        try:
+            try:
+                box["result"] = tts_engine.speak_chunks(
+                    chunk,
+                    lang=lang,
+                    log_fn=log,
+                    tts_text=chunk_tts,
+                    on_playback_start=on_playback_start,
+                )
+            except TypeError:
+                on_playback_start()
+                box["result"] = tts_engine.speak_chunks(
+                    chunk, lang=lang, log_fn=log, tts_text=chunk_tts
+                )
+        except Exception as exc:
+            box["error"] = exc
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=_job, name="insane-tts-chunk", daemon=True)
+    worker.start()
+    while not done.wait(_TTS_PLAY_POLL_S):
+        if _current_tts_token() != my_token:
+            _stop_active_mci_playback()
+            return False
+    if _current_tts_token() != my_token:
+        return False
+    if "error" in box:
+        raise box["error"]  # type: ignore[misc]
+    # Preserve the original guarantee that playback-start UI fires even if
+    # a mocked/older engine returns without invoking the callback.
+    on_playback_start()
+    return True
 
 
 def _speaking_cadence_loop(stop_event: threading.Event, text: str):
@@ -523,7 +642,10 @@ def speak(text: str, mode: str = "normal", tts_text: str | None = None):
 
     stt_engine.begin_tts()
     try:
+        my_token = _current_tts_token()
         with _tts_call_lock:
+            if _current_tts_token() != my_token:
+                return
             boost = {"answer": VOL_ANSWER, "warning": VOL_WARNING}.get(mode) if _env_bool("TTS_BOOST_VOLUME", False) else None
             original_vol = None
             if boost:
@@ -542,6 +664,8 @@ def speak(text: str, mode: str = "normal", tts_text: str | None = None):
             ui_lock = threading.Lock()
 
             def _on_playback_start() -> None:
+                if _current_tts_token() != my_token:
+                    return
                 with ui_lock:
                     if started_ui["done"]:
                         return
@@ -557,19 +681,26 @@ def speak(text: str, mode: str = "normal", tts_text: str | None = None):
 
             _bridge_set_state("thinking", speaker="none", audio_level=0.0, status_text="")
             try:
-                import tts_engine
-                try:
-                    tts_engine.speak_chunks(
-                        text,
-                        lang=_current_lang,
-                        log_fn=log,
-                        tts_text=tts_text,
-                        on_playback_start=_on_playback_start,
-                    )
-                except TypeError:
-                    _on_playback_start()
-                    tts_engine.speak_chunks(text, lang=_current_lang, log_fn=log, tts_text=tts_text)
-                _on_playback_start()
+                import tts_engine  # ensure module loaded before chunk loop
+                _ = tts_engine
+                disp_chunks = _split_tts_chunks(text, max_chars=_TTS_BARGE_CHUNK_CHARS)
+                tts_chunks = (
+                    _split_tts_chunks(tts_text, max_chars=_TTS_BARGE_CHUNK_CHARS)
+                    if tts_text else []
+                )
+                for idx, chunk in enumerate(disp_chunks):
+                    if _current_tts_token() != my_token:
+                        break
+                    if tts_text and len(disp_chunks) == 1:
+                        chunk_tts = tts_text
+                    elif tts_chunks and idx < len(tts_chunks):
+                        chunk_tts = tts_chunks[idx]
+                    else:
+                        chunk_tts = None
+                    if not _speak_chunk_interruptible(
+                        chunk, chunk_tts, my_token, _on_playback_start, _current_lang
+                    ):
+                        break
             finally:
                 stop_cadence.set()
                 try:
@@ -630,6 +761,9 @@ _last_priv_toggle_time = 0
 # wake word, fullscreen auto-yield, and loud-media suppression for a single turn.
 _ptt_requested = False
 _ptt_active = False
+_echo_wait_wake = threading.Event()
+_echo_lock_logged = False
+_assistant_quitting = False
 PTT_HOTKEY = os.getenv("PTT_HOTKEY", "ctrl+shift+space").strip().lower()
 
 
@@ -637,6 +771,7 @@ def request_ptt():
     """Hotkey callback: flag a single Push-to-Talk turn for the main loop."""
     global _ptt_requested
     _ptt_requested = True
+    _echo_wait_wake.set()
 
 
 def consume_ptt() -> bool:
@@ -701,6 +836,9 @@ def toggle_wake_word():
 
 def _cleanup_for_exit():
     """Close the Notch WebSocket cleanly, stop listeners and flush logs."""
+    global _assistant_quitting
+    _assistant_quitting = True
+    _echo_wait_wake.set()
     try:
         _bridge_set_state("idle", speaker="none", audio_level=0.0, status_text="")
     except Exception:
@@ -735,6 +873,9 @@ def _exit_process(code: int = 0):
 def shutdown_self(message: str | None = None,
                   exit_after: bool = True):
     """Self-exit intent: clears stale preview, speaks goodbye, exits assistant only."""
+    global _assistant_quitting
+    _assistant_quitting = True
+    _echo_wait_wake.set()
     _invalidate_listen_turn_id(_listen_turn_id)
     _last_live_preview_by_turn.clear()
     terminate_live_transcript()
@@ -899,6 +1040,12 @@ import queue as _queue
 _awaiting_confirmation = False
 _text_confirm_queue: "_queue.Queue[str]" = _queue.Queue(maxsize=8)
 _command_exec_lock = _threading.RLock()
+_text_dispatch_tls = _threading.local()
+
+
+def _in_text_dispatch() -> bool:
+    """True while executing a typed/Command Bar command (must never wait on mic/VAD)."""
+    return int(getattr(_text_dispatch_tls, "depth", 0) or 0) > 0
 
 
 def _pop_text_confirm_nowait() -> str:
@@ -944,7 +1091,12 @@ def ask_confirmation(question: str) -> bool:
             return None
 
         text_ans = _pop_text_confirm_nowait()
-        response = text_ans if text_ans else listen_once(timeout=7).lower().strip()
+        if text_ans:
+            response = text_ans
+        elif _in_text_dispatch():
+            response = ""
+        else:
+            response = listen_once(timeout=7).lower().strip()
         if not response:
             response = _pop_text_confirm_nowait()
         log("HEARD", f"Confirmation inline: '{response}'")
@@ -955,7 +1107,12 @@ def ask_confirmation(question: str) -> bool:
 
         say_localized("Sorry, say yes or no.", "Sorry, haan ya na bolo.")
         text_ans2 = _pop_text_confirm_nowait()
-        response2 = text_ans2 if text_ans2 else listen_once(timeout=6).lower().strip()
+        if text_ans2:
+            response2 = text_ans2
+        elif _in_text_dispatch():
+            response2 = ""
+        else:
+            response2 = listen_once(timeout=6).lower().strip()
         if not response2:
             response2 = _pop_text_confirm_nowait()
         log("HEARD", f"Confirmation retry: '{response2}'")
@@ -980,7 +1137,7 @@ def ask_and_wait(question: str, timeout: int = 10) -> str:
     waiting_for_reply     = True
     last_question_context = question
 
-    response = listen_once(timeout=timeout)
+    response = "" if _in_text_dispatch() else listen_once(timeout=timeout)
 
     waiting_for_reply     = False
     last_question_context = ""
@@ -1849,6 +2006,7 @@ def _capture_voiced_segment(
                         if speech_chunks >= speech_needed:
                             started = True
                             _user_speaking = True
+                            _mic_console("[MIC] Capturing speech...")
                             mic_env.append(rms)
                             spk_env.append(spk_level)
                             live_state["last_ts"] = time.monotonic() - live_interval * 0.5
@@ -1887,6 +2045,8 @@ def _capture_voiced_segment(
             live_state["seq"] += 1
         _invalidate_listen_turn_id(my_turn)
         terminate_live_transcript()
+        if started:
+            _mic_console("[MIC] Speech capture finished.")
 
     if not started or not chunks:
         return None
@@ -1913,6 +2073,7 @@ def _capture_voiced_segment(
                 "discarded_echo": True,
                 "discarded_speaker": True,
                 "max_spk": max_spk_val,
+                "max_spk_ts": time.monotonic(),
             }
             # Phase 2: loud-media circuit breaker — one clean GATE BLOCKED trace
             # line, zero Gemini call and zero Whisper CPU burn.
@@ -1938,6 +2099,7 @@ def _capture_voiced_segment(
         "turn_id": my_turn,
         "discarded_echo": False,
         "max_spk": max_spk_val,
+        "max_spk_ts": time.monotonic(),
         "voiced_p90": voiced_p90_val,
         "bleed_baseline": bleed_baseline_val,
     }
@@ -1961,6 +2123,61 @@ def _ensure_audio_ducking_disabled_once() -> None:
             log("INFO", "Windows Communications audio ducking set to 'Do nothing' (speaker volume & bass protected)")
 
 
+_ECHO_LOCK_POLL_S = 0.15
+
+
+def _echo_wait_poll() -> None:
+    """Sleep one poll interval, waking instantly on quit/PTT when possible."""
+    if time.sleep is _REAL_TIME_SLEEP:
+        _echo_wait_wake.wait(_ECHO_LOCK_POLL_S)
+        _echo_wait_wake.clear()
+    else:
+        # Respect test/embedded sleep hooks while keeping 0.15s poll cadence.
+        time.sleep(_ECHO_LOCK_POLL_S)
+
+
+def _wait_for_echo_clear() -> bool:
+    """Wait out TTS echo lock/cooldown with a single log per episode.
+
+    Returns False when interrupted by quit, a new PTT request, or a stuck
+    cooldown that should not hold the main loop forever.
+    """
+    global _echo_lock_logged
+    logged_this_episode = False
+    cooldown_deadline: float | None = None
+    legacy_wait_notified = False
+    while stt_engine.is_tts_active() or stt_engine.is_capture_blocked():
+        if not logged_this_episode:
+            if not _echo_lock_logged:
+                log("INFO", "Echo lock: TTS active - waiting for playback to end")
+                _echo_lock_logged = True
+            logged_this_episode = True
+        if _assistant_quitting or _ptt_requested:
+            _echo_wait_wake.clear()
+            return False
+        if not stt_engine.is_tts_active():
+            if not legacy_wait_notified:
+                try:
+                    stt_engine.wait_for_capture_clear(timeout=0.0)
+                except TypeError:
+                    stt_engine.wait_for_capture_clear(0.0)
+                except Exception:
+                    pass
+                legacy_wait_notified = True
+            if cooldown_deadline is None:
+                # Real post-TTS cooldown is 0.65s; allow a full 0.15s poll margin.
+                cooldown_deadline = time.monotonic() + 0.9
+            elif time.monotonic() >= cooldown_deadline:
+                _echo_lock_logged = False
+                _echo_wait_wake.clear()
+                return False
+        else:
+            cooldown_deadline = None
+        _echo_wait_poll()
+    _echo_lock_logged = False
+    return True
+
+
 def listen_once(timeout: int = 12, allow_continuation: bool = True,
                 is_ptt: bool = False) -> str:
     """Capture voiced speech, drive ~25Hz RMS levels to the notch bridge, then STT.
@@ -1977,13 +2194,14 @@ def listen_once(timeout: int = 12, allow_continuation: bool = True,
     global _last_stt_result, _translation_reference_source, _current_lang, _last_listen_discarded_by_echo, _trace_capture_turn
     _last_listen_discarded_by_echo = False
     try:
+        if _in_text_dispatch():
+            _last_listen_discarded_by_echo = True
+            return ""
         _ensure_audio_ducking_disabled_once()
-        if stt_engine.is_tts_active() or stt_engine.is_capture_blocked():
-            log("INFO", "Echo lock: waiting for TTS + cooldown before listening...")
-            stt_engine.wait_for_capture_clear()
-            if stt_engine.is_capture_blocked():
-                _last_listen_discarded_by_echo = True
-                return ""
+        if not _wait_for_echo_clear():
+            _last_listen_discarded_by_echo = True
+            _bridge_set_state("idle", speaker="none", audio_level=0.0, status_text="")
+            return ""
         mic_idx = get_mic_device_index()
         stt_engine.drain_input_buffer(0.12, SAMPLE_RATE, mic_idx)
 
@@ -2741,6 +2959,77 @@ def _handle_pending_suggested_action(raw_text: str, detected_lang: str | None = 
 
 
 # ========= MAIN COMMAND HANDLER =========
+_BATTERY_STATUS_QUICK_RE = re.compile(
+    r"^(?:(?:what(?:'s| is)|check|show|tell me)\s+(?:the\s+)?)?"
+    r"battery(?:\s+(?:status|level|percent|percentage|charge))?"
+    r"(?:\s+(?:now|please))?[?.!]*$",
+    re.IGNORECASE,
+)
+
+
+def _read_battery_status_once() -> tuple[int | None, bool | None, bool]:
+    """Return (percent, ac_online, has_battery) quickly without network calls."""
+    try:
+        bat = psutil.sensors_battery()
+    except Exception:
+        bat = None
+    if bat is not None:
+        try:
+            pct = int(round(float(bat.percent)))
+            return pct, bool(bat.power_plugged), True
+        except Exception:
+            pass
+    try:
+        import ecosystem_sync  # lazy: keep startup free of feature imports
+        diag = ecosystem_sync.read_battery_diagnostics()
+        pct_raw = diag.get("charge_percent")
+        has_bat = bool(diag.get("has_battery"))
+        ac = bool(diag.get("ac_online")) if diag.get("ac_online") is not None else None
+        pct = int(round(float(pct_raw))) if (has_bat and pct_raw is not None) else None
+        return pct, ac, has_bat
+    except Exception:
+        return None, None, False
+
+
+def _answer_battery_status_concise(lang: str | None) -> None:
+    """Single-sentence battery percent + AC power status (never daily briefing)."""
+    pct, ac_online, has_battery = _read_battery_status_once()
+    if has_battery and pct is not None:
+        if is_hinglish_mode(lang):
+            ac_phrase = "AC power se connected hai" if ac_online else "AC power se connected nahi hai"
+            msg = f"Battery {pct} percent par hai aur {ac_phrase}."
+        else:
+            ac_phrase = "plugged into AC power" if ac_online else "not plugged into AC power"
+            msg = f"Battery is at {pct} percent and {ac_phrase}."
+    elif ac_online is True:
+        msg = (
+            "Is system mein battery detect nahi hui hai aur ye AC power par chal raha hai."
+            if is_hinglish_mode(lang)
+            else "No battery is detected and the system is running on AC power."
+        )
+    elif ac_online is False:
+        msg = (
+            "Battery detect nahi hui hai aur AC power status bhi off dikh raha hai."
+            if is_hinglish_mode(lang)
+            else "No battery is detected and AC power status is unavailable."
+        )
+    else:
+        msg = (
+            "Battery status abhi read nahi ho pa raha hai."
+            if is_hinglish_mode(lang)
+            else "Battery status could not be read right now."
+        )
+    try:
+        _memory.update_current_turn(
+            route="battery_status",
+            meta={"percent": pct, "ac_online": ac_online, "has_battery": has_battery},
+        )
+        _sync_recent_turns()
+    except Exception:
+        pass
+    speak(msg, mode="answer")
+
+
 def _handle_command_impl(raw: str, detected_lang: str | None = None, _repaired: bool = False):
     global pending_action, silent_mode, free_commands_left, wake_word_use_count, _current_lang
 
@@ -2809,6 +3098,12 @@ def _handle_command_impl(raw: str, detected_lang: str | None = None, _repaired: 
             raw = corrected
             raw_low = corrected.strip().lower()
             _record_turn(user_text=raw)
+
+    # Direct concise battery + AC status must bypass fast-repair to daily briefing.
+    if _BATTERY_STATUS_QUICK_RE.match(raw_low.strip()):
+        log("ACTION", "Battery status: concise battery + AC power readout")
+        _answer_battery_status_concise(active_lang)
+        return
 
     # Fast 0ms local clipped/fragment repair (e.g. "open what", "open insta", "battery hel", "usko band karo")
     if not _repaired:
@@ -3499,34 +3794,12 @@ def startup_greeting():
 
 # startup_greeting is launched from __main__ so importing this module has no audio side effects.
 
-def dispatch_text_command(raw_line: str) -> bool:
-    """Route a piped/typed `CMD:<text>` command straight into INSANE without mic/STT."""
+def _execute_text_command(core: str) -> None:
+    """Run one text command while marked as mic/VAD-independent."""
     global _trace_capture_turn, _current_lang
-    line = str(raw_line or "").strip()
-    if not line:
-        return False
-    if line.upper().startswith("CMD:"):
-        text = line[4:].strip()
-    else:
-        text = line
-    if not text:
-        return False
-
-    # If a blocking confirmation prompt is actively awaiting voice/text reply, satisfy it immediately.
-    if _awaiting_confirmation:
-        try:
-            _text_confirm_queue.put_nowait(text)
-            log("HEARD", f"[TEXT] Confirmation input: '{text}'")
-            return True
-        except Exception:
-            pass
-
-    has_wake = detect_wake_word(text)
-    core = extract_core_command(text) if has_wake else text
-    if not core:
-        return False
-
-    with _command_exec_lock:
+    prev_depth = int(getattr(_text_dispatch_tls, "depth", 0) or 0)
+    _text_dispatch_tls.depth = prev_depth + 1
+    try:
         try:
             detected_lang = stt_engine.detect_text_language(core)
         except Exception:
@@ -3542,6 +3815,53 @@ def dispatch_text_command(raw_line: str) -> bool:
         finally:
             _trace_capture_turn = False
             _bridge_set_state("idle", speaker="none", audio_level=0.0, status_text="")
+    finally:
+        _text_dispatch_tls.depth = prev_depth
+
+
+def dispatch_text_command(raw_line: str) -> bool:
+    """Route a piped/typed `CMD:<text>` command straight into INSANE without mic/STT."""
+    line = str(raw_line or "").strip()
+    if not line:
+        return False
+    if line.upper().startswith("CMD:"):
+        text = line[4:].strip()
+    else:
+        text = line
+    if not text:
+        return False
+
+    # Barge-in: typed/Command Bar commands immediately silence any active TTS
+    # (including long replies) so they never wait 20+ seconds behind speech.
+    _interrupt_active_tts()
+
+    # If a blocking confirmation prompt is actively awaiting voice/text reply, satisfy it immediately.
+    if _awaiting_confirmation:
+        try:
+            _text_confirm_queue.put_nowait(text)
+            log("HEARD", f"[TEXT] Confirmation input: '{text}'")
+            return True
+        except Exception:
+            pass
+
+    has_wake = detect_wake_word(text)
+    core = extract_core_command(text) if has_wake else text
+    if not core:
+        return False
+
+    # Never block the caller (stdin / Command Bar) on a busy command/mic/VAD turn.
+    if not _command_exec_lock.acquire(blocking=False):
+        def _deferred() -> None:
+            with _command_exec_lock:
+                _execute_text_command(core)
+        threading.Thread(
+            target=_deferred, name="insane-text-cmd-deferred", daemon=True
+        ).start()
+        return True
+    try:
+        _execute_text_command(core)
+    finally:
+        _command_exec_lock.release()
     return True
 
 
@@ -3574,10 +3894,41 @@ def start_stdin_command_listener(stream=None) -> threading.Thread:
 
 
 # ========= MAIN LOOP =========
+_AUTO_YIELD_LOG_INTERVAL_S = 30.0
+_AUTO_YIELD_PTT_POLL_S = 0.1
+_AUTO_YIELD_LOG = "[RESOURCE_GUARD] Auto-yield active — use Ctrl+Shift+Space or Command Bar"
+_auto_yield_last_log_ts: float | None = None
+
+
+def _speaker_playback_is_loud(threshold: float = 0.15) -> bool:
+    """Live speaker level check so a stale max_spk from an empty STT turn
+    during playback cannot pin auto-yield forever after playback stops."""
+    meta = _last_capture_meta if isinstance(_last_capture_meta, dict) else {}
+    max_spk = float(meta.get("max_spk", 0.0) or 0.0)
+    ts = float(meta.get("max_spk_ts", 0.0) or 0.0)
+    if max_spk >= threshold and ts <= 0.0:
+        # Legacy/external meta without timestamp: give it one bounded grace window.
+        ts = time.monotonic()
+        try:
+            meta["max_spk_ts"] = ts
+        except Exception:
+            pass
+    fresh = bool(ts) and (time.monotonic() - ts) <= 3.0
+    try:
+        import audio_guard  # lazy: keep startup free of COM/pycaw imports
+        live = float(audio_guard.get_speaker_monitor().sample_acoustic_level())
+    except Exception:
+        live = 0.0
+    if live > 0.0:
+        return live >= threshold
+    return fresh and max_spk >= threshold
+
+
 def assistant_main_loop():
     global free_commands_left, wake_word_use_count, silent_mode
     global listening_active, pending_action, assistant_enabled, private_mode
     global waiting_for_reply, last_question_context
+    global _auto_yield_last_log_ts
 
     while True:
         try:
@@ -3597,21 +3948,35 @@ def assistant_main_loop():
             # sustained loud speaker playback is detected.  Never yield during a
             # Push-to-Talk turn.
             ptt_turn = consume_ptt()
+            echo_lock_active = (
+                stt_engine.is_tts_active() or stt_engine.is_capture_blocked()
+            )
             if (
                 not ptt_turn
                 and resource_guard.REALTIME_AUTO_YIELD
                 and (
                     resource_guard.is_fullscreen_foreground()
-                    or float(_last_capture_meta.get("max_spk", 0.0) or 0.0) >= 0.15
+                    or (not echo_lock_active and _speaker_playback_is_loud(0.15))
                 )
             ):
-                time.sleep(0.5)
+                now = time.monotonic()
+                if (
+                    _auto_yield_last_log_ts is None
+                    or (now - _auto_yield_last_log_ts) >= _AUTO_YIELD_LOG_INTERVAL_S
+                ):
+                    _auto_yield_last_log_ts = now
+                    log("[RESOURCE_GUARD]", "Auto-yield active — use Ctrl+Shift+Space or Command Bar")
                 _bridge_set_state("idle", speaker="none", audio_level=0.0, status_text="")
+                # Poll PTT well inside 150ms so push-to-talk wakes capture promptly.
+                time.sleep(_AUTO_YIELD_PTT_POLL_S)
                 continue
 
             battery_monitor()
             text = listen_once(timeout=8, is_ptt=ptt_turn)
-            if not text: continue
+            if not text:
+                # Avoid a busy re-listen loop while playback/fullscreen clears.
+                time.sleep(0.05)
+                continue
 
             log("HEARD", f"You said: '{text}'")
             has_wake = detect_wake_word(text)

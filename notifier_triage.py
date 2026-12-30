@@ -107,6 +107,60 @@ def _notch_badge(text: str, limit: int = 12) -> str:
         return cleaned
     return cleaned[: max(1, limit - 3)].rstrip() + "..."
 
+_WA_GENERIC_SENDERS = frozenset({
+    "whatsapp",
+    "whatsapp business",
+    "whatsapp business api",
+    "whatsapp messenger",
+})
+_WA_DEDUP_WINDOW_SEC = 30.0
+_SPEAK_MIN_INTERVAL_SEC = 8.0
+
+
+def _norm_wa_text(text: str) -> str:
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip().lower()
+    return cleaned.strip(" \t\r\n:;,.!?-–—\"'")
+
+
+def _is_generic_whatsapp_sender(sender: str) -> bool:
+    norm = _norm_wa_text(sender)
+    return not norm or norm in _WA_GENERIC_SENDERS
+
+
+def _whatsapp_snippets(sender: str, body: str) -> list[tuple[str, str]]:
+    """Return normalized (sender, message) pairs for WhatsApp dedup."""
+    sender_norm = _norm_wa_text(sender)
+    body_raw = str(body or "")
+    if _is_generic_whatsapp_sender(sender):
+        pairs: list[tuple[str, str]] = []
+        pieces = [p.strip() for p in re.split(r"[\r\n]+", body_raw) if p.strip()]
+        for piece in pieces:
+            parts = [
+                p.strip()
+                for p in re.split(r"(?:^|\s)(?=[A-Z][\w.'()\- ]{0,40}:\s)", piece)
+                if p.strip()
+            ]
+            for part in parts:
+                match = re.match(r"^(.{1,60}?)\s*:\s*(.*)$", part)
+                if match:
+                    s_norm = _norm_wa_text(match.group(1))
+                    b_norm = _norm_wa_text(match.group(2))
+                    if s_norm or b_norm:
+                        pairs.append((s_norm, b_norm))
+                else:
+                    b_norm = _norm_wa_text(part)
+                    if b_norm:
+                        pairs.append(("", b_norm))
+        if not pairs:
+            b_norm = _norm_wa_text(body_raw)
+            if b_norm:
+                pairs.append(("", b_norm))
+        return pairs
+    b_norm = _norm_wa_text(body_raw)
+    if sender_norm or b_norm:
+        return [(sender_norm, b_norm)]
+    return []
+
 
 def friendly_app_name(app_id: str) -> str:
     low = str(app_id or "").lower()
@@ -422,6 +476,8 @@ class NotificationTriageListener:
         dedup_window_sec: float = 15.0,
         ring_buffer_size: int = 10,
         clock_fn: Callable[[], float] | None = None,
+        wa_dedup_window_sec: float = _WA_DEDUP_WINDOW_SEC,
+        min_speak_interval_sec: float = _SPEAK_MIN_INTERVAL_SEC,
     ) -> None:
         self.speak_fn = speak_fn
         self.require_bluetooth = (
@@ -437,6 +493,8 @@ class NotificationTriageListener:
         self.notch_status_fn = notch_status_fn
         self.can_announce_fn = can_announce_fn
         self.dedup_window_sec = max(0.0, float(dedup_window_sec))
+        self.wa_dedup_window_sec = max(0.0, float(wa_dedup_window_sec))
+        self.speak_rate_limit_sec = max(0.0, float(min_speak_interval_sec))
         self._clock = clock_fn or time.monotonic
 
         self.available = False
@@ -446,10 +504,50 @@ class NotificationTriageListener:
         self._last_sig: tuple[tuple[int, int], tuple[int, int]] | None = None
         self._seen_ids: set[int] = set()
         self._recent_dedup: dict[tuple[str, str, str], float] = {}
+        self._wa_recent_keys: dict[tuple[str, str], float] = {}
+        self._wa_recent_snippets: dict[str, float] = {}
+        self._last_spoken_at: float | None = None
         self._recent: deque[dict[str, Any]] = deque(maxlen=max(1, int(ring_buffer_size)))
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+
+    def _prune_whatsapp_locked(self, now: float) -> None:
+        cutoff = now - self.wa_dedup_window_sec
+        if self._wa_recent_keys:
+            self._wa_recent_keys = {
+                k: ts for k, ts in self._wa_recent_keys.items() if ts > cutoff
+            }
+        if self._wa_recent_snippets:
+            self._wa_recent_snippets = {
+                k: ts for k, ts in self._wa_recent_snippets.items() if ts > cutoff
+            }
+
+    def _whatsapp_duplicate_locked(self, sender: str, body: str, now: float) -> bool:
+        if self.wa_dedup_window_sec <= 0.0:
+            return False
+        self._prune_whatsapp_locked(now)
+        cutoff = now - self.wa_dedup_window_sec
+        for s_norm, b_norm in _whatsapp_snippets(sender, body):
+            if b_norm:
+                ts = self._wa_recent_snippets.get(b_norm)
+                if ts is not None and ts > cutoff:
+                    return True
+            key = (s_norm, b_norm)
+            ts = self._wa_recent_keys.get(key)
+            if ts is not None and ts > cutoff:
+                return True
+        return False
+
+    def _remember_whatsapp_locked(self, sender: str, body: str, now: float) -> None:
+        if self.wa_dedup_window_sec <= 0.0:
+            return
+        self._prune_whatsapp_locked(now)
+        for s_norm, b_norm in _whatsapp_snippets(sender, body):
+            if b_norm:
+                self._wa_recent_snippets[b_norm] = now
+            if s_norm or b_norm:
+                self._wa_recent_keys[(s_norm, b_norm)] = now
 
     def recent_notifications(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -502,7 +600,7 @@ class NotificationTriageListener:
         notif_id: int | None = None,
         force_bluetooth: bool | None = None,
     ) -> dict[str, Any]:
-        """Classify a notification, deduplicate within 15s, store in ring buffer, and speak."""
+        """Classify a notification, deduplicate, store in ring buffer, and speak (rate-limited)."""
         now = float(self._clock())
         sender_clean = _short_clean(title, 64)
         body_clean = _short_clean(body, 110)
@@ -532,17 +630,32 @@ class NotificationTriageListener:
             mute_instagram=self.mute_instagram,
             language=self.language,
         )
+        if result.get("category") == "whatsapp":
+            with self._lock:
+                if self._whatsapp_duplicate_locked(sender_clean, body_clean, now):
+                    return {"category": "duplicate", "speak": False, "summary": "", "notch_status": ""}
+
         bt_ok = (
             force_bluetooth
             if force_bluetooth is not None
             else (True if not self.require_bluetooth else is_bluetooth_audio_connected())
         )
         result["bluetooth_active"] = bt_ok
-        will_speak = bool(result["speak"] and bt_ok and self.speak_fn is not None)
 
+        rate_limited = False
         with self._lock:
+            if result.get("category") == "whatsapp" and (not result["speak"] or bt_ok):
+                self._remember_whatsapp_locked(sender_clean, body_clean, now)
             if not result["speak"] or bt_ok:
                 self._recent_dedup[dedup_key] = now
+            will_speak = bool(result["speak"] and bt_ok and self.speak_fn is not None)
+            if will_speak and self.speak_rate_limit_sec > 0.0:
+                last_spoken = self._last_spoken_at
+                if last_spoken is not None and (now - last_spoken) < self.speak_rate_limit_sec:
+                    will_speak = False
+                    rate_limited = True
+                else:
+                    self._last_spoken_at = now
             if result.get("summary") or sender_clean or body_clean:
                 self._recent.append({
                     "id": notif_id,
@@ -557,13 +670,15 @@ class NotificationTriageListener:
                     "timestamp": now,
                 })
 
+        result["rate_limited"] = rate_limited
+        result["spoken"] = will_speak
         if result["speak"] and bt_ok:
             if self.notch_status_fn is not None and result.get("notch_status"):
                 try:
                     self.notch_status_fn(str(result["notch_status"])[:12])
                 except Exception:
                     pass
-            if self.speak_fn is not None and self._wait_until_clear_to_announce():
+            if will_speak and self.speak_fn is not None and self._wait_until_clear_to_announce():
                 try:
                     self.speak_fn(result["summary"])
                 except Exception:

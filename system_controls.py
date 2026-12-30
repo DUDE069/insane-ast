@@ -397,7 +397,7 @@ def disconnect_bluetooth_device(
             if is_hi else "There are no Bluetooth devices connected right now."
         )
         tts_txt = "अभी कोई भी ब्लूटूथ डिवाइस कनेक्टेड नहीं है।" if is_hi else msg
-        return {"ok": False, "reason": "none_connected", "device": "", "speech": msg, "tts_text": tts_txt}
+        return {"ok": False, "reason": "none_connected", "device": "", "error": "No Bluetooth devices are currently connected.", "speech": msg, "tts_text": tts_txt}
 
     needle = str(target_name or "").strip().lower()
     chosen = connected[0]
@@ -411,7 +411,7 @@ def disconnect_bluetooth_device(
                 f"'{target_name}' abhi connected Bluetooth devices mein nahi mila."
                 if is_hi else f"I couldn't find '{target_name}' among connected Bluetooth devices."
             )
-            return {"ok": False, "reason": "not_found", "device": target_name, "speech": msg, "tts_text": msg}
+            return {"ok": False, "reason": "not_found", "device": target_name, "error": f"Bluetooth device '{target_name}' not found among connected devices.", "speech": msg, "tts_text": msg}
 
     dev_name = chosen["name"]
     uia_fn = uia_disconnect_fn or _try_disconnect_via_settings_uia
@@ -469,7 +469,7 @@ def disconnect_bluetooth_device(
         f"विंडोज़ ने {dev_name} को बैकग्राउंड से डिस्कनेक्ट करने की परमिशन नहीं दी, इसलिए मैंने ब्लूटूथ सेटिंग्स खोल दी है।"
         if is_hi else msg
     )
-    return {"ok": False, "reason": "opened_settings", "device": dev_name, "verified": False, "speech": msg, "tts_text": tts_txt}
+    return {"ok": False, "reason": "opened_settings", "device": dev_name, "error": f"Windows blocked automatic disconnect for {dev_name}; Bluetooth settings opened for manual disconnect.", "verified": False, "speech": msg, "tts_text": tts_txt}
 
 
 # ========= SETTINGS SHORTCUTS & INSTANT TIME/DATE/BATTERY =========
@@ -1043,6 +1043,8 @@ def parse_system_control_intent(text: str) -> dict[str, Any] | None:
 
     # Volume / media explicit status/control (instant handler in ai_assistant
     # already handles fine-grained phrases; these cover status + media keys).
+    if re.search(r"\b(?:down the volume|volume down|decrease volume)\b", low):
+        return {"kind": "volume_down"}
     if re.search(r"\b(?:volume|vol|awaz|awaaz)\b", low) and re.search(
         r"\b(?:status|kitna|kitne|how\s+much|level|current|what\s+is|batao|bataiye)\b", low
     ):
@@ -1068,6 +1070,8 @@ def parse_system_control_intent(text: str) -> dict[str, Any] | None:
             return {"kind": "media_key", "key": "stop"}
         if re.search(r"\bmute\b", low):
             return {"kind": "media_key", "key": "mute"}
+    if any(p in low for p in ("change the music", "change music", "next music", "skip song", "skip track")):
+        return {"kind": "media_key", "key": "next"}
 
     # 1. Settings deep-links
     if re.search(r"\bsettings\b", low):
@@ -1211,6 +1215,16 @@ def execute_system_control(
 
     if kind == "volume_status":
         return _done(get_volume_status(lang=lang))
+    if kind == "volume_down":
+        import actions as _actions
+        try:
+            _actions.change_volume(-10)
+            lvl = _actions.get_system_volume_percent()
+            disp = f"Volume decreased." if str(lang or "").lower() not in ("hi", "hinglish") else "Volume ghatayi ki."
+            tts = f"Volume decreased." if str(lang or "").lower() not in ("hi", "hinglish") else "Volume ghatayi ki."
+            return _done({"ok": True, "speech": disp, "tts_text": tts})
+        except Exception:
+            return _done({"ok": False, "speech": "Volume decrease failed.", "tts_text": "Volume decrease failed."})
 
     if kind == "media_key":
         return _done(send_media_key_verified(str(parsed.get("key") or "playpause"), lang=lang))
