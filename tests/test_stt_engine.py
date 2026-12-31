@@ -64,7 +64,7 @@ def test_resolve_command_text_uses_raw_language_and_english_command():
 def test_gemini_stt_in_memory_wav_16k_mono_pcm16():
     captured = {}
 
-    def fake_call(wav_bytes):
+    def fake_call(wav_bytes, cancelled=None):
         captured["wav"] = wav_bytes
         return '{"raw_text":"in saying close instagram window",' \
                '"english_text":"close instagram window","language":"hinglish"}'
@@ -88,7 +88,10 @@ def test_gemini_stt_in_memory_wav_16k_mono_pcm16():
 
 
 def test_gemini_timeout_is_enforced():
-    def slow_call(wav_bytes):
+    assert st.GEMINI_STT_TIMEOUT_SECONDS == 6.0
+    assert st._MAX_GEMINI_STT_TIMEOUT_SECONDS == 6.0
+
+    def slow_call(wav_bytes, cancelled=None):
         time.sleep(0.9)
         return '{"raw_text":"x","english_text":"x","language":"en"}'
 
@@ -142,8 +145,14 @@ def test_whisper_fallback_explicit_cpu_int8_and_initial_prompt():
     assert init.get("device") == "cpu", init
     assert init.get("compute_type") == "int8", init
     tr = calls[0]["transcribe"]
+    assert st.WHISPER_MODEL_NAME == "small"
     assert tr.get("initial_prompt") == st.WHISPER_INITIAL_PROMPT, tr
-    assert "Insane" in tr["initial_prompt"] and "Ariyan" in tr["initial_prompt"]
+    for term in ("Insane", "volume", "WhatsApp", "Chrome", "open", "close"):
+        assert term.lower() in tr["initial_prompt"].lower(), (term, tr["initial_prompt"])
+    assert tr.get("language") == "en", tr
+    assert tr.get("condition_on_previous_text") is False, tr
+    assert tr.get("no_speech_threshold") == 0.6, tr
+    assert init.get("cpu_threads") == st.get_whisper_cpu_threads(), init
     assert res["provider"] == "whisper" and res["english_text"].strip() == "open chrome", res
 
 

@@ -57,8 +57,10 @@ def test_strict_wake_gate_and_negation_guards() -> None:
     assert st.detect_wake_word("i think insane is a cool song") is False
     assert st.split_wake_word("baby tonight we dance insane forever")[0] is False
 
-    # STT prompt: no few-shot command examples, explicit empty JSON for silence.
-    assert st.WHISPER_INITIAL_PROMPT == "Insane. Ariyan."
+    # STT prompt: vocabulary bias only (no few-shot command examples), explicit empty JSON for silence.
+    assert st.WHISPER_INITIAL_PROMPT.startswith("Insane, hey Insane")
+    for vocab in ("volume", "brightness", "WhatsApp", "Chrome", "YouTube", "open", "close"):
+        assert vocab.lower() in st.WHISPER_INITIAL_PROMPT.lower(), vocab
     assert '"raw_text":"","english_text":"","language":"en"' in st.STT_SYSTEM_PROMPT
     low_prompt = st.STT_SYSTEM_PROMPT.lower()
     for banned in ("open chrome", "open whatsapp", "what time is it", "close instagram"):

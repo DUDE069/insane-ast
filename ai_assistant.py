@@ -468,7 +468,7 @@ _tts_call_lock = threading.Lock()
 _tts_state_lock = threading.Lock()
 _tts_token = 0
 _TTS_PLAY_POLL_S = 0.05
-_TTS_BARGE_CHUNK_CHARS = 60
+_TTS_BARGE_CHUNK_CHARS = 220
 
 
 def _current_tts_token() -> int:
@@ -519,7 +519,7 @@ def _speak_chunk_interruptible(
     on_playback_start,
     lang: str | None,
 ) -> bool:
-    """Play one <=~75-char TTS chunk on a cancellable worker; False on barge-in."""
+    """Play one <=~220-char TTS chunk on a cancellable worker; False on barge-in."""
     import tts_engine
 
     done = threading.Event()
@@ -1171,7 +1171,7 @@ def handle_gemini_question_response(reply_text: str):
 _last_ai_question: dict = {}   # {"question": "..."} when Insane asked something
 
 # ========= APP REGISTRY (single source of truth: app_registry.py) =========
-from app_registry import (APP_REGISTRY, PROTECTED, canonicalize_app_name,
+from app_registry import (APP_REGISTRY, APP_ALIASES, PROTECTED, canonicalize_app_name,
                           parse_open_command, resolve_and_open_app)
 
 # ========= SMART APP OPEN/CLOSE =========
@@ -1213,6 +1213,113 @@ def smart_open_app(name: str, prefer: str = "auto", speak_unresolved: bool = Tru
                   f"installed={result.get('installed')} target={result.get('target')}")
     speak(spoken)
     return True
+
+_FUZZY_OPEN_VERBS = {
+    "open", "opn", "opne", "opem", "openu", "openi", "oopen", "oopn",
+    "ope", "oop", "launch", "start", "run", "kholo", "khol", "kholdo", "chalu",
+}
+
+
+def _looks_like_fuzzy_open_verb(token: str) -> bool:
+    t = re.sub(r"[^a-z]", "", str(token or "").lower())
+    if not t:
+        return False
+    if t in _FUZZY_OPEN_VERBS:
+        return True
+    if t.startswith("open") and len(t) <= 8:
+        return True
+    if t.startswith("opn") and len(t) <= 6:
+        return True
+    return False
+
+
+def _resolve_known_app_fuzzy(target: str) -> str | None:
+    """Resolve a possibly clipped app target to a known registry canonical key."""
+    import difflib
+
+    t = re.sub(r"[^\w\s]", " ", str(target or "").lower())
+    t = re.sub(r"\s+", " ", t).strip()
+    if not t:
+        return None
+    canon = canonicalize_app_name(t)
+    if canon in APP_REGISTRY:
+        return canon
+    compact = re.sub(r"[^a-z0-9]", "", t)
+    if not compact:
+        return None
+    candidates: list[tuple[str, str]] = []
+    for canonical, aliases in APP_ALIASES.items():
+        if canonical in APP_REGISTRY:
+            key = re.sub(r"[^a-z0-9]", "", canonical.lower())
+            if key:
+                candidates.append((key, canonical))
+        for alias in aliases:
+            key = re.sub(r"[^a-z0-9]", "", str(alias).lower())
+            if key:
+                candidates.append((key, canonical))
+    for key, canonical in candidates:
+        if compact == key:
+            return canonical
+    if len(compact) < 4:
+        return None
+    best_app = None
+    best_ratio = 0.0
+    for key, canonical in candidates:
+        if abs(len(key) - len(compact)) > 5:
+            continue
+        r = difflib.SequenceMatcher(None, compact, key).ratio()
+        if r > best_ratio:
+            best_ratio = r
+            best_app = canonical
+    if best_app and best_ratio >= 0.84:
+        return best_app
+    return None
+
+
+def _match_fuzzy_open_app(raw_text: str) -> str | None:
+    """Catch garbled open-app commands (e.g. 'o penu whatsapp') offline.
+
+    Runs before Gemini/intent repair so fuzzy launcher phrases route straight
+    to the local app opener instead of chat/settings fallback.
+    """
+    low = re.sub(r"[^\w\s]", " ", str(raw_text or "").lower())
+    low = re.sub(r"\bo\s+pen", "open", low)
+    low = re.sub(r"\bop\s+en", "open", low)
+    tokens = [w for w in low.split() if w]
+    if not tokens:
+        return None
+    if re.search(
+        r"(?:^|\b)(?:don'?t|dont|do\s+not|never|mat|nahi|nhi|not)\s+(?:\w+\s+){0,2}"
+        r"(?:open|openu|kholo|khol|launch|start|run)\b",
+        low,
+    ):
+        return None
+    if any(x in low for x in ("matlab", "meaning", "what does", "kya hota", "ka matlab")):
+        return None
+    lead_fillers = {"insane", "hey", "ok", "okay", "please", "zara", "bro", "bhai", "boss"}
+    while tokens and tokens[0] in lead_fillers:
+        tokens.pop(0)
+    if len(tokens) < 2:
+        return None
+    target_tokens: list[str] | None = None
+    if _looks_like_fuzzy_open_verb(tokens[0]):
+        target_tokens = tokens[1:]
+    elif len(tokens) >= 3 and _looks_like_fuzzy_open_verb(tokens[0] + tokens[1]):
+        target_tokens = tokens[2:]
+    elif _looks_like_fuzzy_open_verb(tokens[-1]):
+        target_tokens = tokens[:-1]
+    if not target_tokens:
+        return None
+    target_fillers = {
+        "the", "my", "app", "application", "please", "now", "karo", "kar",
+        "do", "de", "dena", "kholo", "khol", "open", "launch", "start", "run",
+        "u", "window", "tab",
+    }
+    cleaned = [w for w in target_tokens if w not in target_fillers]
+    if not cleaned or len(cleaned) > 4:
+        return None
+    return _resolve_known_app_fuzzy(" ".join(cleaned))
+
 
 def _open_url(url: str, browser: str = "chrome"):
     if browser == "brave":   path = BRAVE_PATH
@@ -1845,6 +1952,19 @@ def _capture_voiced_segment(
     global _user_speaking, _last_capture_meta, _ptt_active
     import queue as _q
 
+    try:
+        max_utterance_seconds = float(max_utterance_seconds)
+    except Exception:
+        max_utterance_seconds = 12.0 if is_ptt else 8.0
+    max_utterance_seconds = max(
+        0.5, min(max_utterance_seconds, 12.0 if is_ptt else 8.0)
+    )
+    try:
+        effective_pause = float(pause_seconds)
+    except Exception:
+        effective_pause = 1.0
+    effective_pause = max(0.25, min(effective_pause, 1.0))
+
     _ptt_active = is_ptt
     terminate_live_transcript()
     my_turn = _next_listen_turn_id()
@@ -1872,11 +1992,15 @@ def _capture_voiced_segment(
     voiced_mic_env: list[float] = []
     bleed_samples: list[float] = []
     started = False
-    silence_needed = max(10, int(round(pause_seconds / 0.04)))
+    silence_needed = max(8, int(round(effective_pause / 0.04)))
     speech_needed = 3
     idle_max_chunks = max(1, int(round(timeout * 25)))
-    utterance_max_chunks = max(idle_max_chunks, int(round(max_utterance_seconds * 25)))
+    utterance_max_chunks = max(1, int(round(max_utterance_seconds * 25)))
     sil_threshold = 0.007
+    # Rolling quiet-frame ambient noise floor (fan/room hum) learned while idle.
+    ambient_floor = 0.004
+    ambient_initialized = False
+    capture_floor = ambient_floor
 
     live_mode = stt_engine.get_live_transcript_mode()
     live_interval = stt_engine.get_live_transcript_interval()
@@ -1997,20 +2121,38 @@ def _capture_voiced_segment(
                     strict_blocked = False
                 level = min(1.0, max(0.0, rms / 0.12))
                 chunks.append(chunk.copy())
-                is_user_voiced = (not strict_blocked) and (rms > eff_threshold)
+                spk_active = monitor is not None and spk_level >= 0.012
                 if not started:
+                    if not spk_active:
+                        if not ambient_initialized:
+                            ambient_floor = min(max(rms, 0.0), 0.012)
+                            ambient_initialized = True
+                        elif rms < ambient_floor:
+                            ambient_floor = ambient_floor * 0.7 + rms * 0.3
+                        else:
+                            ambient_floor = ambient_floor * 0.92 + rms * 0.08
+                        ambient_floor = max(0.0, min(0.12, ambient_floor))
+                        start_threshold = max(
+                            eff_threshold,
+                            sil_threshold,
+                            ambient_floor * 2.5 + 0.003,
+                        )
+                    else:
+                        start_threshold = eff_threshold
+                    is_user_voiced = (not strict_blocked) and (rms > start_threshold)
                     if is_user_voiced:
                         speech_chunks += 1
                         silence_chunks = 0
                         voiced_mic_env.append(rms)
                         if speech_chunks >= speech_needed:
                             started = True
+                            capture_floor = ambient_floor
                             _user_speaking = True
                             _mic_console("[MIC] Capturing speech...")
                             mic_env.append(rms)
                             spk_env.append(spk_level)
                             live_state["last_ts"] = time.monotonic() - live_interval * 0.5
-                            limit = max(limit, idx + utterance_max_chunks)
+                            limit = idx + utterance_max_chunks
                     else:
                         speech_chunks = 0
                         voiced_mic_env.clear()
@@ -2023,8 +2165,12 @@ def _capture_voiced_segment(
                 else:
                     mic_env.append(rms)
                     spk_env.append(spk_level)
-                    # Let silence advance when mic settles back down to speaker bleed floor
-                    active_floor = max(sil_threshold, eff_threshold * 0.72)
+                    # Let silence advance when mic settles back down to ambient/speaker floor
+                    active_floor = max(
+                        sil_threshold,
+                        capture_floor * 2.0 + 0.002,
+                        eff_threshold * 0.72,
+                    )
                     if (not strict_blocked) and (rms > active_floor):
                         silence_chunks = 0
                         voiced_mic_env.append(rms)
@@ -2183,8 +2329,9 @@ def listen_once(timeout: int = 12, allow_continuation: bool = True,
     """Capture voiced speech, drive ~25Hz RMS levels to the notch bridge, then STT.
 
     Pause-tolerant adaptive VAD:
-    - Waits ~1.4s-1.8s (VAD_PAUSE_SECONDS, default 1.55s) of trailing silence
-      once speech starts, up to VAD_MAX_UTTERANCE_SECONDS (default 20s).
+    - Tracks a rolling ambient noise floor; waits ~1.0s of trailing silence
+      relative to that floor once speech starts, capped at 8s normally
+      (VAD_MAX_UTTERANCE_SECONDS) and <=12s for Push-to-Talk turns.
     - If the first chunk ends mid-thought (dangling connector/verb), opens one
       brief continuation window (~1.8s) and stitches both chunks together.
 
@@ -2205,8 +2352,11 @@ def listen_once(timeout: int = 12, allow_continuation: bool = True,
         mic_idx = get_mic_device_index()
         stt_engine.drain_input_buffer(0.12, SAMPLE_RATE, mic_idx)
 
-        pause_sec = _env_float("VAD_PAUSE_SECONDS", 1.55, 0.8, 4.0)
-        max_utt_sec = _env_float("VAD_MAX_UTTERANCE_SECONDS", 20.0, 5.0, 45.0)
+        pause_sec = _env_float("VAD_PAUSE_SECONDS", 1.0, 0.6, 1.0)
+        if is_ptt:
+            max_utt_sec = _env_float("VAD_MAX_UTTERANCE_SECONDS_PTT", 12.0, 5.0, 12.0)
+        else:
+            max_utt_sec = _env_float("VAD_MAX_UTTERANCE_SECONDS", 8.0, 5.0, 8.0)
         cont_sec = _env_float("VAD_CONTINUATION_SECONDS", 1.8, 0.8, 4.0)
 
         audio_np = _capture_voiced_segment(
@@ -3116,6 +3266,20 @@ def _handle_command_impl(raw: str, detected_lang: str | None = None, _repaired: 
         if local_fix and local_fix.get("repaired_text") and local_fix["repaired_text"].lower() != raw_low:
             log("INFO", f"Fast intent repair: '{raw_low}' -> '{local_fix['repaired_text']}' ({local_fix['intent']})")
             handle_command(local_fix["repaired_text"], detected_lang=active_lang, _repaired=True)
+            return
+
+    # Offline-safe fuzzy open-app launcher: "o penu whatsapp" -> open whatsapp
+    # (never falls through to 503 chat/settings fallback or queues stale open_app).
+    if not _repaired:
+        fuzzy_app = _match_fuzzy_open_app(raw_low)
+        if fuzzy_app:
+            log("ACTION", f"Fuzzy open-app route: '{raw_low}' -> open {fuzzy_app}")
+            try:
+                _memory.clear_pending_slot()
+                _memory.clear_pending_action()
+            except Exception:
+                pass
+            smart_open_app(fuzzy_app)
             return
 
     # Instant local Media & Volume commands (EN / Hindi / Hinglish) BEFORE open/close/tab/chat routing.

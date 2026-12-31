@@ -1,6 +1,6 @@
 """Verification tests for insane-ast upgrades:
 a) GEMINI_MODEL / GEMINI_STT_MODEL default to gemini-3.5-flash-lite & .env overrides conflicting env vars
-b) WHISPER_MODEL defaults to multilingual 'base' (not 'tiny.en')
+b) WHISPER_MODEL defaults to multilingual 'small' (not 'tiny.en')
 c) MIC_DEVICE_INDEX defaults to None with fallback on missing/disconnected index
 d) Voice routing hits lazy handlers for DesktopEngine, RelayBridge, CloudDispatcher
 e) Zero references to nircmd.exe remain and nircmd.exe is deleted
@@ -77,14 +77,14 @@ def test_gemini_model_defaults_and_env_override() -> None:
         _restore_env(saved)
 
 
-def test_whisper_model_defaults_to_multilingual_base() -> None:
+def test_whisper_model_defaults_to_multilingual_small() -> None:
     import stt_engine as st
 
     saved = _save_env(("WHISPER_MODEL",))
     try:
         os.environ.pop("WHISPER_MODEL", None)
-        assert st.WHISPER_MODEL_NAME == "base"
-        assert st.get_whisper_model_name() == "base"
+        assert st.WHISPER_MODEL_NAME == "small"
+        assert st.get_whisper_model_name() == "small"
 
         fake_mod = types.ModuleType("faster_whisper")
         calls = []
@@ -115,11 +115,12 @@ def test_whisper_model_defaults_to_multilingual_base() -> None:
             else:
                 sys.modules["faster_whisper"] = orig_mod
 
-        assert calls and calls[0]["model"] == "base", calls
+        assert calls and calls[0]["model"] == "small", calls
         assert calls[0]["init"]["device"] == "cpu"
         assert calls[0]["init"]["compute_type"] == "int8"
-        assert "language" not in calls[0]["transcribe"], calls[0]["transcribe"]
-        assert res["model"] == "base" and res["language"] == "hi", res
+        assert calls[0]["transcribe"].get("language") == "en", calls[0]["transcribe"]
+        assert calls[0]["transcribe"].get("condition_on_previous_text") is False, calls[0]["transcribe"]
+        assert res["model"] == "small" and res["language"] == "hi", res
     finally:
         _restore_env(saved)
 
@@ -299,7 +300,7 @@ def test_aq_token_resilience_and_single_shot_fallback() -> None:
                 "english_text": "chrome kholo",
                 "language": "hinglish",
                 "provider": "whisper",
-                "model": "base",
+                "model": "small",
                 "fallback": False,
             }
 
@@ -326,11 +327,15 @@ def test_active_media_first_tts_chunking_widgets_and_triage() -> None:
     import notch_bridge as nb
     import notifier_triage as nt
 
-    # 1. TTS chunking on long capability reply
+    # 1. TTS chunking on long capability reply; <=220-char replies stay single-request.
     long_reply = ci.get_capability_reply("what can you do")
     assert long_reply and len(long_reply) > 160
     chunks = ai._split_tts_chunks(long_reply, max_chars=160)
     assert len(chunks) >= 2 and all(len(c) <= 160 for c in chunks), chunks
+    assert ai._TTS_BARGE_CHUNK_CHARS == 220
+    short_reply = "Short reply under the single-request threshold."
+    assert len(short_reply) <= 220
+    assert ai._split_tts_chunks(short_reply, max_chars=ai._TTS_BARGE_CHUNK_CHARS) == [short_reply]
 
     # 2. Active media first before YouTube preset
     spoken: list[str] = []
@@ -615,7 +620,7 @@ def test_auto_launch_notch_helper() -> None:
 def main() -> int:
     tests = [
         test_gemini_model_defaults_and_env_override,
-        test_whisper_model_defaults_to_multilingual_base,
+        test_whisper_model_defaults_to_multilingual_small,
         test_mic_device_index_default_none_and_fallback,
         test_voice_routing_hits_lazy_handlers,
         test_zero_nircmd_references_and_brightness_fallback,

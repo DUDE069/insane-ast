@@ -57,8 +57,10 @@ def test_synchronized_playback_start_and_short_chunk0() -> None:
         idx_synth = events.index("synth_done")
         idx_speaking = events.index("bridge:speaking")
         assert idx_thinking < idx_synth < idx_speaking, events
-        # Chunk 0 MUST be <= 75 chars for low time-to-first-audio
-        assert len(synthesized[0]) <= 75, (len(synthesized[0]), synthesized[0])
+        # Replies <=220 chars use a single Edge-TTS request (barge-in still via MCI).
+        assert len(long_msg) <= 220
+        assert len(synthesized) == 1, synthesized
+        assert len(synthesized[0]) <= 220, (len(synthesized[0]), synthesized[0])
     finally:
         te._synthesize_edge_to_file = orig_synth
         te._play_mp3_winmm = orig_play

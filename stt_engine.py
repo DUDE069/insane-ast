@@ -35,10 +35,10 @@ import resource_guard
 DEFAULT_STT_PROVIDER = "gemini"
 DEFAULT_GEMINI_STT_MODEL = "gemini-3.5-flash-lite"
 GEMINI_STT_MODEL = DEFAULT_GEMINI_STT_MODEL
-GEMINI_STT_TIMEOUT_SECONDS = 10.0
+GEMINI_STT_TIMEOUT_SECONDS = 6.0
 # Hard cap on Gemini STT network wait so slow cloud calls never stall the
-# 8-11s fallback window (keeps local Whisper fallback snappy).
-_MAX_GEMINI_STT_TIMEOUT_SECONDS = 4.5
+# fallback window (keeps local Whisper fallback snappy).
+_MAX_GEMINI_STT_TIMEOUT_SECONDS = 6.0
 ECHO_COOLDOWN_SECONDS = 0.65
 
 DEFAULT_LIVE_TRANSCRIPT_MODE = "gemini_chunked"
@@ -87,15 +87,19 @@ def _env_int(name: str, default: int, low: int, high: int) -> int:
         return default
 
 
-WHISPER_MODEL_NAME = "base"
+WHISPER_MODEL_NAME = "small"
 WHISPER_DEVICE = "cpu"
 WHISPER_COMPUTE_TYPE = "int8"
+WHISPER_DEFAULT_CPU_THREADS = 4
 WHISPER_IDLE_UNLOAD_SECONDS = _env_int(
     "WHISPER_IDLE_UNLOAD_SECONDS", 120, 5, 86400
 )
-# Minimal wake/name bias only — never seed command sentences (prevents
-# Whisper from hallucinating pre-baked phrases on silence or noise).
-WHISPER_INITIAL_PROMPT = "Insane. Ariyan."
+# Vocabulary bias only — common wake/Hinglish/app terms (keeps output in
+# Latin script and stops Urdu/Turkish/loop hallucinations on noise).
+WHISPER_INITIAL_PROMPT = (
+    "Insane, hey Insane, volume, brightness, WhatsApp, Chrome, YouTube, "
+    "notification, battery status, open, close, message"
+)
 
 
 load_stt_env()
@@ -193,15 +197,22 @@ def should_log_stt_quota_notice() -> bool:
         return flag
 
 
-def _note_quota_exhausted(exc: BaseException) -> None:
-    """Set the 429 cooldown and print one clean notice (never an auth log)."""
+def _note_quota_exhausted(exc: BaseException, log_notice: bool = True) -> None:
+    """Set the 429 cooldown and print one clean notice (never an auth log).
+
+    `log_notice=False` is used for calls that already timed out: the cooldown
+    is stored silently so a late 429 can never print into a future turn.
+    """
     if not is_stt_in_cooldown():
         set_stt_quota_cooldown(exc=exc)
+    if not log_notice:
+        return
     if should_log_stt_quota_notice():
         rem = int(round(get_stt_cooldown_remaining() / 60.0))
         print(
             f"[STT] Gemini 429 quota exhausted — pausing cloud STT "
-            f"for {rem}m; Push-to-Talk uses capped local Whisper."
+            f"for {rem}m; Push-to-Talk uses capped local Whisper.",
+            flush=True,
         )
 
 
@@ -471,6 +482,17 @@ def get_whisper_model_name() -> str:
     return _clean_env_value(os.getenv("WHISPER_MODEL", "")) or WHISPER_MODEL_NAME
 
 
+def get_whisper_cpu_threads() -> int:
+    """Whisper CPU threads: 4 by default, honoring explicit WHISPER_CPU_THREADS."""
+    raw = _clean_env_value(os.getenv("WHISPER_CPU_THREADS", ""))
+    if raw:
+        try:
+            return max(1, min(16, int(raw)))
+        except Exception:
+            pass
+    return WHISPER_DEFAULT_CPU_THREADS
+
+
 def _get_gemini_client(api_key: str):
     global _gemini_client, _gemini_key
     clean_key = _clean_env_value(api_key)
@@ -590,13 +612,17 @@ def _is_transient_api_error(exc: BaseException) -> bool:
     )
 
 
-def _call_gemini_stt(wav_bytes: bytes) -> str:
+def _call_gemini_stt(wav_bytes: bytes,
+                     cancelled: threading.Event | None = None) -> str:
     """Gemini Flash-Lite STT call with short backoff retries on transient 503/429.
 
     Honors the 429 quota cooldown: if a previous call hit RESOURCE_EXHAUSTED,
     raises _GeminiQuotaCooldownError immediately instead of hammering the endpoint.
     A genuine 429 sets a cooldown (parsed retryDelay, capped) and logs a single
     clean notice once — it is never mislogged as "Gemini auth rejected".
+
+    If `cancelled` is set (caller already timed out and moved on), any late
+    429 stores the cooldown silently and never prints a notice into a future turn.
     """
     if is_stt_in_cooldown():
         rem = get_stt_cooldown_remaining()
@@ -619,6 +645,8 @@ def _call_gemini_stt(wav_bytes: bytes) -> str:
     response = None
     last_exc: BaseException | None = None
     for delay in (0.0, 0.8, 1.8):
+        if cancelled is not None and cancelled.is_set():
+            raise TimeoutError("Gemini STT call cancelled after caller timeout")
         if delay > 0:
             time.sleep(delay)
         try:
@@ -631,12 +659,14 @@ def _call_gemini_stt(wav_bytes: bytes) -> str:
             break
         except BaseException as exc:
             last_exc = exc
+            late = cancelled is not None and cancelled.is_set()
             if _is_quota_error(exc):
                 # Quota exhaustion: set cooldown, log one clean notice, never
-                # mark as auth rejected, and do not retry blindly.
-                _note_quota_exhausted(exc)
+                # mark as auth rejected, and do not retry blindly. A timed-out
+                # call stores the cooldown silently (no late log next turn).
+                _note_quota_exhausted(exc, log_notice=not late)
                 raise
-            if _is_auth_error(exc) or not _is_transient_api_error(exc):
+            if late or _is_auth_error(exc) or not _is_transient_api_error(exc):
                 raise
     if last_exc is not None:
         raise last_exc
@@ -663,10 +693,11 @@ def transcribe_with_gemini(audio_np, sample_rate: int = 16000,
     timeout = max(0.5, min(_MAX_GEMINI_STT_TIMEOUT_SECONDS, float(timeout)))
     wav_bytes = encode_wav_pcm16(audio_np, sample_rate)
     box: dict = {}
+    cancelled = threading.Event()
 
     def _worker():
         try:
-            box["text"] = _call_gemini_stt(wav_bytes)
+            box["text"] = _call_gemini_stt(wav_bytes, cancelled=cancelled)
         except BaseException as exc:  # noqa: BLE001 - forwarded to caller
             box["error"] = exc
 
@@ -674,6 +705,8 @@ def transcribe_with_gemini(audio_np, sample_rate: int = 16000,
     thread.start()
     thread.join(timeout)
     if thread.is_alive():
+        # Tell the orphaned worker to suppress late logs/side effects.
+        cancelled.set()
         raise TimeoutError(f"Gemini STT timed out after {timeout:.1f}s")
     if "error" in box:
         raise box["error"]
@@ -692,11 +725,11 @@ _whisper_load_lock = threading.Lock()
 
 
 def load_whisper_model(model_name: str | None = None):
-    """Lazy-load faster-whisper (default multilingual base) on CPU with int8.
+    """Lazy-load faster-whisper (default small) on CPU with int8.
 
     Locked to CPU (never touches Intel Iris Xe GPU):
-      device="cpu", compute_type="int8", cpu_threads=2 (env WHISPER_CPU_THREADS),
-      num_workers=1.
+      device="cpu", compute_type="int8", cpu_threads=4 (env WHISPER_CPU_THREADS),
+      num_workers=1. Strictly lazy: never imported/loaded at module import.
     Records use so the idle auto-unload clock resets.
     """
     global _whisper_model, _whisper_model_id
@@ -712,7 +745,7 @@ def load_whisper_model(model_name: str | None = None):
         kwargs = {
             "device": WHISPER_DEVICE,
             "compute_type": WHISPER_COMPUTE_TYPE,
-            "cpu_threads": resource_guard.WHISPER_CPU_THREADS,
+            "cpu_threads": get_whisper_cpu_threads(),
             "num_workers": 1,
         }
         try:
@@ -769,18 +802,19 @@ def is_hallucinated_transcript(text: str) -> bool:
 
 
 def transcribe_with_whisper(audio_np, sample_rate: int = 16000) -> dict:
-    """Offline fallback transcription (multilingual base, int8, vocab prompt)."""
+    """Offline fallback transcription (small, int8, English Latin-script output)."""
     record_whisper_use()
     model_name = get_whisper_model_name()
     model = load_whisper_model(model_name)
     transcribe_kwargs = {
         "beam_size": 3,
+        "language": "en",
         "vad_filter": True,
         "vad_parameters": dict(min_silence_duration_ms=300),
+        "condition_on_previous_text": False,
+        "no_speech_threshold": 0.6,
         "initial_prompt": WHISPER_INITIAL_PROMPT,
     }
-    if model_name.endswith(".en"):
-        transcribe_kwargs["language"] = "en"
     segments, info = model.transcribe(audio_np, **transcribe_kwargs)
     text = " ".join(
         (getattr(seg, "text", "") or "").strip() for seg in segments
@@ -862,17 +896,22 @@ def transcribe_partial_gemini(audio_np, sample_rate: int = 16000, timeout: float
     except Exception:
         return ""
     box: dict = {}
+    cancelled = threading.Event()
 
     def _worker():
         try:
-            box["text"] = _call_gemini_stt(wav_bytes)
+            box["text"] = _call_gemini_stt(wav_bytes, cancelled=cancelled)
         except BaseException as exc:
             box["error"] = exc
 
     th = threading.Thread(target=_worker, name="insane-live-stt", daemon=True)
     th.start()
     th.join(max(0.5, min(4.0, float(timeout))))
-    if th.is_alive() or "error" in box:
+    if th.is_alive():
+        # Suppress late 429 notices from this orphaned preview call.
+        cancelled.set()
+        return ""
+    if "error" in box:
         return ""
     try:
         parsed = parse_stt_response(box.get("text", ""))
@@ -884,6 +923,23 @@ def transcribe_partial_gemini(audio_np, sample_rate: int = 16000, timeout: float
 def get_stt_provider() -> str:
     p = os.getenv("STT_PROVIDER", DEFAULT_STT_PROVIDER).strip().lower()
     return p if p in ("gemini", "whisper") else DEFAULT_STT_PROVIDER
+
+
+def _short_gemini_failure_reason(exc: BaseException | None = None,
+                                 fallback_text: str = "") -> str:
+    """One-word failure reason for the Live Console fallback line."""
+    msg = f"{type(exc).__name__ if exc is not None else ''} {exc or ''} {fallback_text or ''}".lower()
+    if isinstance(exc, TimeoutError) or "timed out" in msg or "timeout" in msg:
+        return "timeout"
+    if isinstance(exc, _GeminiQuotaCooldownError) or any(
+        tok in msg for tok in ("429", "resource_exhausted", "rate limit", "quota")
+    ):
+        return "429"
+    if any(tok in msg for tok in ("503", "unavailable", "overloaded")):
+        return "503"
+    if "auth" in msg or "401" in msg or "unauthenticated" in msg:
+        return "auth"
+    return "error"
 
 
 def transcribe_audio(audio_np, sample_rate: int = 16000,
@@ -906,25 +962,30 @@ def transcribe_audio(audio_np, sample_rate: int = 16000,
     global _gemini_auth_rejected, _gemini_auth_reason
     provider = (provider or get_stt_provider()).strip().lower()
     gemini_error = None
+    gemini_fail_reason = ""
     max_spk = 0.0 if max_spk is None else float(max_spk)
 
     if provider == "gemini":
         if _gemini_auth_rejected:
             gemini_error = _gemini_auth_reason or "Gemini auth rejected"
+            gemini_fail_reason = "auth"
         elif is_stt_in_cooldown():
             # Quota cooldown: skip Gemini cloud call entirely.
             gemini_error = (
                 f"Gemini STT in 429 quota cooldown "
                 f"({get_stt_cooldown_remaining():.0f}s remaining)"
             )
+            gemini_fail_reason = "429"
         else:
             print("[STT] Transcribing (gemini)...", flush=True)
             try:
                 return transcribe_with_gemini(audio_np, sample_rate)
             except _GeminiQuotaCooldownError as exc:
                 gemini_error = str(exc)
+                gemini_fail_reason = "429"
             except Exception as exc:
                 gemini_error = f"{type(exc).__name__}: {exc}"
+                gemini_fail_reason = _short_gemini_failure_reason(exc, gemini_error)
                 if _is_quota_error(exc):
                     # 429 / RESOURCE_EXHAUSTED: ensure the cooldown is set
                     # cleanly and never mislog it as "Gemini auth rejected".
@@ -934,7 +995,8 @@ def transcribe_audio(audio_np, sample_rate: int = 16000,
                     _gemini_auth_reason = gemini_error
                     print(
                         f"[STT] Gemini auth rejected ({gemini_error}) — "
-                        f"falling back to offline Whisper ({get_whisper_model_name()}, {WHISPER_COMPUTE_TYPE})."
+                        f"falling back to offline Whisper ({get_whisper_model_name()}, {WHISPER_COMPUTE_TYPE}).",
+                        flush=True,
                     )
 
     # Loud-media circuit breaker blocks Whisper fallback only when Gemini
@@ -971,9 +1033,12 @@ def transcribe_audio(audio_np, sample_rate: int = 16000,
         }
 
     if gemini_error:
+        reason = gemini_fail_reason or _short_gemini_failure_reason(
+            None, gemini_error
+        )
         print(
-            f"[STT] Fallback -> whisper ({get_whisper_model_name()}, "
-            f"{WHISPER_COMPUTE_TYPE})...",
+            f"[STT] Gemini failed ({reason}) -> whisper "
+            f"({get_whisper_model_name()}, {WHISPER_COMPUTE_TYPE})...",
             flush=True,
         )
     try:

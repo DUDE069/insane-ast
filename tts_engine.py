@@ -37,6 +37,9 @@ DEFAULT_TTS_RATE = "+4%"
 DEFAULT_EDGE_TIMEOUT_SEC = 8.0
 DEFAULT_LOCK_SINGLE_VOICE = True
 _EDGE_COOLDOWN_SEC = 20.0
+# Replies up to this length are one Edge-TTS request (faster end-to-end;
+# barge-in still works because playback stops via winmm MCI).
+_SINGLE_TTS_REQUEST_MAX_CHARS = 220
 
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 _HINGLISH_HINT_WORDS = {
@@ -516,7 +519,7 @@ def speak_chunks(
     tts_text: str | None = None,
     on_playback_start: Callable[[], None] | None = None,
 ) -> dict[str, str]:
-    """Speak cleaned text via Tier 1 (fast <=75 char Chunk 0 + N+1 prefetch) with SAPI5 fallback.
+    """Speak cleaned text via Tier 1 (single <=220-char request or chunked prefetch) with SAPI5 fallback.
 
     Fires `on_playback_start()` right when Chunk 0 audio playback begins.
     """
@@ -538,17 +541,30 @@ def speak_chunks(
             except Exception:
                 pass
 
+    single_short = (
+        len(clean_edge) <= _SINGLE_TTS_REQUEST_MAX_CHARS
+        and len(clean_disp) <= _SINGLE_TTS_REQUEST_MAX_CHARS
+    )
     provider = get_tts_provider()
     use_edge = provider in ("edge", "auto") and time.monotonic() >= _edge_cooldown_until
 
     if not use_edge:
-        for chunk in split_tts_chunks(clean_disp, max_chars=160, first_max_chars=75):
+        sapi_chunks = (
+            ([clean_disp] if clean_disp else [])
+            if single_short
+            else split_tts_chunks(clean_disp, max_chars=160, first_max_chars=75)
+        )
+        for chunk in sapi_chunks:
             _call_speak_sapi(chunk, log_fn=log_fn, on_start=_fire_start_once)
         trace_logger.trace("SPEAK", f"tts tier=sapi5 voice=sapi5 chars={len(clean_disp)}")
         return {"tier": "sapi5", "voice": "sapi5"}
 
-    edge_chunks = split_tts_chunks(clean_edge, max_chars=135, first_max_chars=75)
-    disp_chunks = split_tts_chunks(clean_disp, max_chars=160, first_max_chars=75)
+    if single_short:
+        edge_chunks = [clean_edge]
+        disp_chunks = [clean_disp] if clean_disp else []
+    else:
+        edge_chunks = split_tts_chunks(clean_edge, max_chars=135, first_max_chars=75)
+        disp_chunks = split_tts_chunks(clean_disp, max_chars=160, first_max_chars=75)
     voice = select_voice(clean_edge, lang=lang)
     rate = get_tts_rate()
     timeout = get_edge_timeout_seconds()

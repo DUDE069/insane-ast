@@ -51,8 +51,11 @@ def test_resource_guard_priority_and_whisper_limits() -> None:
     assert rg.WHISPER_IDLE_UNLOAD_SECONDS == 120
     assert rg.LIVE_TRANSCRIPT_ONLY_WHEN_ACTIVE is True
     assert rg.REALTIME_AUTO_YIELD is True
+    assert st.WHISPER_MODEL_NAME == "small"
     assert st.WHISPER_DEVICE == "cpu"
     assert st.WHISPER_COMPUTE_TYPE == "int8"
+    assert st.WHISPER_DEFAULT_CPU_THREADS == 4
+    assert st.get_whisper_cpu_threads() == 4
     assert st.WHISPER_IDLE_UNLOAD_SECONDS == 120
 
     # set_below_normal_priority is best-effort; on Windows it calls SetPriorityClass.
@@ -62,14 +65,14 @@ def test_resource_guard_priority_and_whisper_limits() -> None:
     rg.reset_priority_for_tests()
     assert rg.priority_was_set() is False
 
-    # Whisper is loaded with cpu/int8/cpu_threads=2/num_workers=1.
+    # Whisper is loaded with cpu/int8/cpu_threads=4/num_workers=1.
     calls = []
     fake_mod = _fake_whisper_module(calls)
     orig_mod = sys.modules.get("faster_whisper")
     sys.modules["faster_whisper"] = fake_mod
     st._whisper_model = None
     try:
-        st.load_whisper_model("base")
+        st.load_whisper_model("small")
     finally:
         st._whisper_model = None
         if orig_mod is None:
@@ -77,10 +80,11 @@ def test_resource_guard_priority_and_whisper_limits() -> None:
         else:
             sys.modules["faster_whisper"] = orig_mod
     assert calls, "whisper model was never loaded"
+    assert calls[0]["model"] == "small", calls
     init = calls[0]["init"]
     assert init.get("device") == "cpu", init
     assert init.get("compute_type") == "int8", init
-    assert init.get("cpu_threads") == 2, init
+    assert init.get("cpu_threads") == 4, init
     assert init.get("num_workers") == 1, init
 
     # Whisper idle auto-unload: release after WHISPER_IDLE_UNLOAD_SECONDS.
