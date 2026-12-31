@@ -207,6 +207,109 @@ def test_instant_media_and_volume_routing():
         ai.get_current_volume_percent = orig_get_vol
 
 
+def test_spotify_open_no_vision() -> None:
+    # Minimal patch: only what we need for Spotify routing
+    spoken.clear(); calls.clear()
+    ai.speak = lambda text, mode="normal": spoken.append(text)
+    ai.beep_working = lambda *a, **k: None
+    ai._bridge_set_state = lambda *a, **k: None
+    ai.close_active_window = lambda dry_run=False: calls.setdefault("close_active_window", 0) + 1 or {"ok": True, "kind": "wm_close", "title": "X", "process": "", "class": ""}
+    ai.resolve_and_open_app = lambda canonical, prefer="auto": calls.setdefault("resolve_open", []).append({"canonical": canonical, "prefer": prefer}) or {"spoken": f"Opening {canonical.title()}.", "tier": 1, "kind": "app", "installed": True, "target": canonical}
+    ai.immediate_shutdown = lambda: None
+    ai.immediate_restart = lambda: None
+    ai._exit_process = lambda code=0: None
+    ai._cleanup_for_exit = lambda: None
+    # Monkey-patch execute_system_control to capture url/mode instead of opening browser
+    import system_controls as sc
+    orig_exe = sc.execute_system_control
+    captured: dict = {}
+    sc.execute_system_control = lambda parsed, lang=None: captured.update(
+        {"ok": True, "url": sc.build_spotify_web_url(str(parsed.get("mode") or "open"), str(parsed.get("query") or "")), "mode": str(parsed.get("mode") or "open"), "query": str(parsed.get("query") or "")}
+    ) or {"ok": True, "url": sc.build_spotify_web_url(str(parsed.get("mode") or "open"), str(parsed.get("query") or "")), "mode": str(parsed.get("mode") or "open"), "query": str(parsed.get("query") or "")}
+    try:
+        route("open spotify")
+    finally:
+        sc.execute_system_control = orig_exe
+    # Should have opened the base Spotify Web URL (no Vision goal)
+    assert len(calls.get("resolve_open", [])) == 0, calls
+    assert "open.spotify.com" in captured.get("url", "") and "collection" not in captured.get("url", "") and "search" not in captured.get("url", ""), (captured.get("url", ""), captured)
+
+
+def test_spotify_liked_songs() -> None:
+    spoken.clear(); calls.clear()
+    ai.speak = lambda text, mode="normal": spoken.append(text)
+    ai.beep_working = lambda *a, **k: None
+    ai._bridge_set_state = lambda *a, **k: None
+    ai.close_active_window = lambda dry_run=False: {"ok": True, "kind": "wm_close", "title": "X", "process": "", "class": ""}
+    ai.resolve_and_open_app = lambda canonical, prefer="auto": {"spoken": f"Opening {canonical.title()}.", "tier": 1, "kind": "app", "installed": True, "target": canonical}
+    ai.immediate_shutdown = lambda: None
+    ai.immediate_restart = lambda: None
+    ai._exit_process = lambda code=0: None
+    ai._cleanup_for_exit = lambda: None
+    import system_controls as sc
+    orig_exe = sc.execute_system_control
+    captured: dict = {}
+    sc.execute_system_control = lambda parsed, lang=None: captured.update(
+        {"ok": True, "url": sc.build_spotify_web_url(str(parsed.get("mode") or "liked"), str(parsed.get("query") or "")), "mode": str(parsed.get("mode") or "liked"), "query": str(parsed.get("query") or "")}
+    ) or {"ok": True, "url": sc.build_spotify_web_url(str(parsed.get("mode") or "liked"), str(parsed.get("query") or "")), "mode": str(parsed.get("mode") or "liked"), "query": str(parsed.get("query") or "")}
+    try:
+        route("open spotify and play my liked music")
+    finally:
+        sc.execute_system_control = orig_exe
+    liked_urls = [u for u in [captured.get("url", "")] if "collection/tracks" in u]
+    assert len(liked_urls) >= 1, (captured, "expected liked URL")
+
+
+def test_spotify_search_and_play() -> None:
+    spoken.clear(); calls.clear()
+    ai.speak = lambda text, mode="normal": spoken.append(text)
+    ai.beep_working = lambda *a, **k: None
+    ai._bridge_set_state = lambda *a, **k: None
+    ai.close_active_window = lambda dry_run=False: {"ok": True, "kind": "wm_close", "title": "X", "process": "", "class": ""}
+    ai.resolve_and_open_app = lambda canonical, prefer="auto": {"spoken": f"Opening {canonical.title()}.", "tier": 1, "kind": "app", "installed": True, "target": canonical}
+    ai.immediate_shutdown = lambda: None
+    ai.immediate_restart = lambda: None
+    ai._exit_process = lambda code=0: None
+    ai._cleanup_for_exit = lambda: None
+    import system_controls as sc
+    orig_exe = sc.execute_system_control
+    captured: dict = {}
+    sc.execute_system_control = lambda parsed, lang=None: captured.update(
+        {"ok": True, "url": sc.build_spotify_web_url(str(parsed.get("mode") or "search"), str(parsed.get("query") or "")), "mode": str(parsed.get("mode") or "search"), "query": str(parsed.get("query") or "")}
+    ) or {"ok": True, "url": sc.build_spotify_web_url(str(parsed.get("mode") or "search"), str(parsed.get("query") or "")), "mode": str(parsed.get("mode") or "search"), "query": str(parsed.get("query") or "")}
+    try:
+        route("open spotify and play blinding lights")
+    finally:
+        sc.execute_system_control = orig_exe
+    search_urls = [u for u in [captured.get("url", "")] if "search/" in u]
+    assert len(search_urls) >= 1, (captured, "expected search URL")
+
+
+def test_spotify_play_song_on_spotify() -> None:
+    spoken.clear(); calls.clear()
+    ai.speak = lambda text, mode="normal": spoken.append(text)
+    ai.beep_working = lambda *a, **k: None
+    ai._bridge_set_state = lambda *a, **k: None
+    ai.close_active_window = lambda dry_run=False: {"ok": True, "kind": "wm_close", "title": "X", "process": "", "class": ""}
+    ai.resolve_and_open_app = lambda canonical, prefer="auto": {"spoken": f"Opening {canonical.title()}.", "tier": 1, "kind": "app", "installed": True, "target": canonical}
+    ai.immediate_shutdown = lambda: None
+    ai.immediate_restart = lambda: None
+    ai._exit_process = lambda code=0: None
+    ai._cleanup_for_exit = lambda: None
+    import system_controls as sc
+    orig_exe = sc.execute_system_control
+    captured: dict = {}
+    sc.execute_system_control = lambda parsed, lang=None: captured.update(
+        {"ok": True, "url": sc.build_spotify_web_url(str(parsed.get("mode") or "search"), str(parsed.get("query") or "")), "mode": str(parsed.get("mode") or "search"), "query": str(parsed.get("query") or "")}
+    ) or {"ok": True, "url": sc.build_spotify_web_url(str(parsed.get("mode") or "search"), str(parsed.get("query") or "")), "mode": str(parsed.get("mode") or "search"), "query": str(parsed.get("query") or "")}
+    try:
+        route("play kesariya on spotify")
+    finally:
+        sc.execute_system_control = orig_exe
+    search_urls = [u for u in [captured.get("url", "")] if "search/" in u]
+    assert len(search_urls) >= 1, (captured, "expected search URL")
+
+
 def main() -> int:
     _patch()
     tests = [
@@ -220,6 +323,10 @@ def main() -> int:
         test_translate_command_english_to_hindi,
         test_translate_reference_command_uses_previous_utterance,
         test_instant_media_and_volume_routing,
+        test_spotify_open_no_vision,
+        test_spotify_liked_songs,
+        test_spotify_search_and_play,
+        test_spotify_play_song_on_spotify,
     ]
     for fn in tests:
         fn()

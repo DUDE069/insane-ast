@@ -16,6 +16,7 @@ import os
 import re
 import subprocess
 import time
+import webbrowser
 from typing import Any, Callable
 
 import trace_logger
@@ -51,6 +52,25 @@ _BT_NOISE_RE = re.compile(
     r"(?:^|\b)(?:radio|enumerator|adapter|protocol|service|transport|rfcomm|avrcp|a2dp|hands-free|ag audio|le device|generic attribute|system firmware|microsoft bluetooth)\b",
     re.IGNORECASE,
 )
+
+# ========= SPOTIFY WEB / PWA URLS =========
+SPOTIFY_WEB_URL = "https://open.spotify.com/?utm_source=pwa_install"
+SPOTIFY_LIKED_URL = "https://open.spotify.com/collection/tracks?utm_source=pwa_install"
+
+
+def build_spotify_web_url(mode: str, query: str = "") -> str:
+    """Build Spotify Web/PWA URL for the given mode and optional query."""
+    mode = str(mode or "").strip().lower()
+    query = str(query or "").strip()
+    if mode in ("open", "resume"):
+        return SPOTIFY_WEB_URL
+    if mode == "liked":
+        return SPOTIFY_LIKED_URL
+    if mode == "search":
+        if query:
+            return f"https://open.spotify.com/search/{__import__('urllib').parse.quote(query)}?utm_source=pwa_install"
+        return SPOTIFY_WEB_URL
+    return SPOTIFY_WEB_URL
 
 
 def _run_powershell(ps_script: str, timeout: float = 8.0) -> tuple[int, str, str]:
@@ -1072,6 +1092,19 @@ def parse_system_control_intent(text: str) -> dict[str, Any] | None:
             return {"kind": "media_key", "key": "mute"}
     if any(p in low for p in ("change the music", "change music", "next music", "skip song", "skip track")):
         return {"kind": "media_key", "key": "next"}
+    # 5. Spotify voice/text phrases
+    if any(p in low for p in ("open spotify", "spotify play", "play spotify", "spotify")):
+        # Determine intent from surrounding context
+        if any(w in low for w in ("liked", "like", "favourite", "favorite", "my playlist", "my songs")):
+            return {"kind": "spotify_open", "mode": "liked", "query": "", "vision_play_goal": "click_first_track"}
+        if any(w in low for w in ("search", "find", "look up")):
+            # extract query after "search" / "find" / "look up"
+            m = re.search(r"(?:search|find|look up)\s+(.+?)(?:\s+on\s+spotify|$)", low)
+            q = m.group(1).strip() if m else ""
+            return {"kind": "spotify_open", "mode": "search", "query": q, "vision_play_goal": "search_and_play"}
+        if any(w in low for w in ("resume", "continue", "play")):
+            return {"kind": "spotify_open", "mode": "resume", "query": "", "vision_play_goal": "resume_playback"}
+        return {"kind": "spotify_open", "mode": "open", "query": "", "vision_play_goal": None}
 
     # 1. Settings deep-links
     if re.search(r"\bsettings\b", low):
@@ -1225,6 +1258,23 @@ def execute_system_control(
             return _done({"ok": True, "speech": disp, "tts_text": tts})
         except Exception:
             return _done({"ok": False, "speech": "Volume decrease failed.", "tts_text": "Volume decrease failed."})
+
+    if kind == "spotify_open":
+        mode = str(parsed.get("mode") or "open")
+        query = str(parsed.get("query") or "")
+        url = build_spotify_web_url(mode, query)
+        webbrowser.open(url)
+        # Return structured result for ai_assistant to trigger short play handoff
+        vision_play_goal = parsed.get("vision_play_goal")
+        return _done({
+            "ok": True,
+            "url": url,
+            "mode": mode,
+            "query": query,
+            "vision_play_goal": vision_play_goal,
+            "speech": f"Opened Spotify {mode}.",
+            "tts_text": f"Opened Spotify {mode}.",
+        })
 
     if kind == "media_key":
         return _done(send_media_key_verified(str(parsed.get("key") or "playpause"), lang=lang))

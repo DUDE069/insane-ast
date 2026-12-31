@@ -3555,6 +3555,274 @@ def _answer_battery_status_concise(lang: str | None) -> None:
     speak(msg, mode="answer")
 
 
+# ========= SPOTIFY WEB / PWA COMMAND ROUTING =========
+_SPOTIFY_RENDER_WAIT_S = 2.8
+_SPOTIFY_GENERIC_QUERIES = {
+    "", "song", "songs", "music", "track", "tracks", "playlist", "playlists",
+    "spotify", "it", "this", "that", "something", "anything", "now", "please",
+}
+
+
+def _parse_spotify_command(text: str) -> dict | None:
+    """Parse Spotify web commands into the system_controls spotify_open shape.
+
+    Supports: "open spotify", "play my liked music/songs", "play <song> on
+    spotify", "open spotify and play ...", "resume spotify", "search <q> on
+    spotify". Pure non-Spotify media/chat queries return None.
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    low = _norm_intent_text(raw)
+    if not low:
+        return None
+    has_spotify = bool(re.search(r"\bspotify\b", low))
+    liked_topic = bool(
+        re.search(
+            r"\b(?:liked|favorite|favourite)\s+(?:music|songs?|tracks?|playlist|likes)\b",
+            low,
+        )
+        or re.search(r"\bmy\s+liked\s+(?:music|songs?|tracks?|playlist)?\b", low)
+        or re.search(r"\bmy\s+(?:favorite|favourite)\s+(?:music|songs?|tracks?|playlist)\b", low)
+    )
+    play_liked = bool(
+        re.match(
+            r"^(?:(?:can|could|would)\s+you\s+|please\s+|insane[\s,]+)?"
+            r"(?:play|start|open|put\s+on|resume|continue)\s+"
+            r"(?:my\s+)?(?:liked|favorite|favourite)\b",
+            low,
+        )
+    )
+    if not (has_spotify or play_liked or (liked_topic and low.startswith(("play ", "open ", "start ")))):
+        return None
+    if has_spotify and not play_liked:
+        command_like = bool(
+            re.match(
+                r"^(?:(?:can|could|would)\s+you\s+|please\s+|insane[\s,]+)?"
+                r"(?:open|launch|start|play|resume|continue|search|find|look\s+up|put|listen|run|spotify)\b",
+                low,
+            )
+        )
+        if not command_like:
+            return None
+
+    # A compound non-music action (e.g. "open spotify and check notifications")
+    # must stay with DesktopEngine instead of opening Spotify alone.
+    has_music_action = bool(
+        re.search(
+            r"\b(?:play|resume|continue|search|find|look\s+up|liked|favorite|favourite|music|songs?)\b",
+            low,
+        )
+    )
+
+    if liked_topic or play_liked:
+        return {
+            "kind": "spotify_open",
+            "mode": "liked",
+            "query": "",
+            "vision_play_goal": "click_first_track",
+        }
+
+    # Explicit search: "search <q> on spotify", "find <q> on spotify", "search spotify for <q>"
+    q = ""
+    m = re.search(
+        r"\b(?:search|find|look\s+up)\s+(?:for\s+)?spotify(?:\s+for)?\s+(.+)$",
+        raw,
+        re.IGNORECASE,
+    )
+    if not m:
+        m = re.search(
+            r"\b(?:search|find|look\s+up)\s+(?:for\s+)?(.+?)(?:\s+(?:on|in)\s+spotify)?$",
+            raw,
+            re.IGNORECASE,
+        )
+    if m:
+        q = re.sub(r"\s+", " ", m.group(1)).strip(" .,!?;:")
+        q = re.sub(r"\s+(?:on|in)\s+spotify\b.*$", "", q, flags=re.IGNORECASE).strip()
+        if q.lower() in _SPOTIFY_GENERIC_QUERIES:
+            q = ""
+        if q:
+            return {
+                "kind": "spotify_open",
+                "mode": "search",
+                "query": q,
+                "vision_play_goal": "search_and_play",
+            }
+
+    # "play <song/query> on spotify" / "open spotify and play <query>" / "spotify play <query>"
+    m = re.search(r"\bplay\s+(.+)$", raw, re.IGNORECASE)
+    if m:
+        candidate = m.group(1)
+        candidate = re.sub(
+            r"\s+(?:on|in)\s+spotify\b.*$", "", candidate, flags=re.IGNORECASE
+        ).strip()
+        candidate = re.sub(r"\bspotify\b", " ", candidate, flags=re.IGNORECASE)
+        candidate = re.sub(r"\s+", " ", candidate).strip(" .,!?;:")
+        candidate = re.sub(
+            r"^(?:my|the|some|a|an)\s+", "", candidate, flags=re.IGNORECASE
+        ).strip()
+        if candidate.lower() not in _SPOTIFY_GENERIC_QUERIES:
+            return {
+                "kind": "spotify_open",
+                "mode": "search",
+                "query": candidate,
+                "vision_play_goal": "search_and_play",
+            }
+        return {
+            "kind": "spotify_open",
+            "mode": "resume",
+            "query": "",
+            "vision_play_goal": "resume_playback",
+        }
+
+    if re.search(r"\b(?:resume|continue|play)\b", low):
+        return {
+            "kind": "spotify_open",
+            "mode": "resume",
+            "query": "",
+            "vision_play_goal": "resume_playback",
+        }
+
+    if has_spotify:
+        if re.search(r"\band\b", low) and not has_music_action:
+            return None
+        return {
+            "kind": "spotify_open",
+            "mode": "open",
+            "query": "",
+            "vision_play_goal": None,
+        }
+    return None
+
+
+def _spotify_vision_goal(mode: str, query: str = "") -> str:
+    if mode == "liked":
+        return (
+            "On the open Spotify Web Player page, click the green Play button on the "
+            "Liked Songs header to start playing your liked songs."
+        )
+    if mode == "search":
+        target = query or "the song"
+        return (
+            f"On the open Spotify Web Player search results, click Play on the top "
+            f"matching song or playlist result for {target!r} to start playing it."
+        )
+    return (
+        "On the open Spotify Web Player page, click the Play button in the bottom "
+        "player bar to resume playback."
+    )
+
+
+def _spotify_wait_cancelled() -> bool:
+    if _assistant_quitting:
+        return True
+    ks = _kill_switch()
+    if ks is not None:
+        try:
+            return bool(ks.is_aborted())
+        except Exception:
+            pass
+    return False
+
+
+def _wait_spotify_render(seconds: float | None = None) -> bool:
+    """Wait for Spotify Web to render; returns False if quit/abort cancelled."""
+    total = _SPOTIFY_RENDER_WAIT_S if seconds is None else float(seconds)
+    remaining = max(0.0, total)
+    while remaining > 0.0:
+        if _spotify_wait_cancelled():
+            return False
+        step = min(0.1, remaining)
+        time.sleep(step)
+        remaining -= step
+    return not _spotify_wait_cancelled()
+
+
+def _run_spotify_vision_goal(goal: str, lang: str | None = None) -> dict | None:
+    """Run a focused Skydive Vision goal for the already-open Spotify Web page."""
+    try:
+        from desktop_automation import engine as da_engine
+        try:
+            from desktop_automation import kill_switch
+            if kill_switch.is_aborted() or _consume_kill_switch_abort("spotify"):
+                return None
+        except Exception:
+            pass
+        _bridge_set_state("acting", speaker="none", audio_level=0.0, status_text="Spotify")
+        try:
+            res = da_engine.run_vision_task(
+                goal=goal,
+                lang=lang or _current_lang,
+                mode="drive",
+                max_steps=5,
+                confirm_callback=ask_confirmation,
+                status_callback=lambda st, txt: _bridge_set_state(
+                    "error" if st == "error" else "acting",
+                    speaker="none",
+                    audio_level=0.0,
+                    status_text=str(txt or "Spotify")[:12],
+                ),
+            )
+        finally:
+            _bridge_set_state("idle", speaker="none", audio_level=0.0, status_text="")
+        ok = bool(isinstance(res, dict) and res.get("ok"))
+        log("ACTION", f"Spotify Skydive Vision goal={goal!r} ok={ok}")
+        try:
+            _memory.update_current_turn(
+                route="spotify_vision" if ok else "error",
+                meta={"goal": goal, "ok": ok},
+            )
+            _sync_recent_turns()
+        except Exception:
+            pass
+        return res if isinstance(res, dict) else None
+    except Exception as e:
+        log("ERROR", f"Spotify Vision failed: {e}")
+        return None
+
+
+def handle_spotify_command(text: str, detected_lang: str | None = None) -> bool:
+    """Route Spotify open/liked/search/resume commands through system_controls."""
+    parsed = _parse_spotify_command(text)
+    if not parsed:
+        return False
+    lang = detected_lang if detected_lang is not None else _current_lang
+    res: dict = {}
+    try:
+        # Ensure urllib.parse is loaded for system_controls.build_spotify_web_url search URLs.
+        import urllib.parse  # noqa: F401
+        from system_controls import execute_system_control
+        got = execute_system_control(dict(parsed), lang=lang)
+        if isinstance(got, dict):
+            res = got
+    except Exception as e:
+        log("ERROR", f"Spotify web handler failed: {e}")
+    mode = str(res.get("mode") or parsed.get("mode") or "open").strip().lower()
+    query = str(res.get("query") or parsed.get("query") or "").strip()
+    if query.lower() in _SPOTIFY_GENERIC_QUERIES:
+        query = ""
+    if mode == "open":
+        log("ACTION", "Spotify web handler mode=open (no Vision)")
+        speak("Opening Spotify.", mode="answer")
+        return True
+    if mode == "liked":
+        status = "Opening your liked songs on Spotify."
+    elif mode == "search":
+        status = (
+            f"Opening Spotify to play {query}."
+            if query else "Opening Spotify."
+        )
+    else:
+        mode = "resume"
+        status = "Opening Spotify to resume playback."
+    speak(status, mode="answer")
+    if not _wait_spotify_render():
+        log("ACTION", "Spotify Vision cancelled during render wait")
+        return True
+    _run_spotify_vision_goal(_spotify_vision_goal(mode, query), lang=lang)
+    return True
+
+
 def _handle_command_impl(raw: str, detected_lang: str | None = None, _repaired: bool = False):
     global pending_action, silent_mode, free_commands_left, wake_word_use_count, _current_lang
 
@@ -3642,6 +3910,12 @@ def _handle_command_impl(raw: str, detected_lang: str | None = None, _repaired: 
             log("INFO", f"Fast intent repair: '{raw_low}' -> '{local_fix['repaired_text']}' ({local_fix['intent']})")
             handle_command(local_fix["repaired_text"], detected_lang=active_lang, _repaired=True)
             return
+
+    # Spotify Web/PWA commands (open / liked songs / search / resume) MUST run
+    # ahead of fuzzy app-open, generic media, Windows system controls, YouTube
+    # and web-search/LLM fallbacks.
+    if handle_spotify_command(raw.strip(), detected_lang=active_lang):
+        return
 
     # Offline-safe fuzzy open-app launcher: "o penu whatsapp" -> open whatsapp
     # (never falls through to 503 chat/settings fallback or queues stale open_app).
