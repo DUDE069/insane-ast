@@ -156,6 +156,79 @@ def test_whisper_fallback_explicit_cpu_int8_and_initial_prompt():
     assert res["provider"] == "whisper" and res["english_text"].strip() == "open chrome", res
 
 
+def test_gemini_http_options_receives_milliseconds():
+    import google.genai as genai_mod
+
+    captured = []
+    orig_client_cls = genai_mod.Client
+    orig_client = st._gemini_client
+    orig_key = st._gemini_key
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            captured.append(kwargs)
+
+    genai_mod.Client = FakeClient
+    st._gemini_client = None
+    st._gemini_key = None
+    try:
+        assert st._gemini_stt_http_timeout_ms() == 6000
+        client = st._get_gemini_client("test-ms-key")
+    finally:
+        genai_mod.Client = orig_client_cls
+        st._gemini_client = orig_client
+        st._gemini_key = orig_key
+    assert isinstance(client, FakeClient)
+    assert len(captured) == 1, captured
+    http_options = captured[0].get("http_options")
+    assert http_options is not None and http_options.timeout == 6000, captured
+
+
+def test_voice_over_media_allows_whisper_fallback_under_loud_media():
+    fake_mod, calls = _install_fake_whisper()
+    orig_mod = sys.modules.get("faster_whisper")
+    sys.modules["faster_whisper"] = fake_mod
+    orig_gem = st.transcribe_with_gemini
+    orig_model = st._whisper_model
+
+    def timeout_gemini(*a, **k):
+        raise TimeoutError("gemini stt timeout")
+
+    st.transcribe_with_gemini = timeout_gemini
+    st._whisper_model = None
+    try:
+        res_vom = st.transcribe_audio(
+            np.zeros(1600, dtype=np.float32),
+            16000,
+            provider="gemini",
+            max_spk=0.25,
+            voice_over_media=True,
+        )
+        calls_after_vom = len(calls)
+        st._whisper_model = None
+        res_blocked = st.transcribe_audio(
+            np.zeros(1600, dtype=np.float32),
+            16000,
+            provider="gemini",
+            max_spk=0.25,
+            voice_over_media=False,
+        )
+    finally:
+        st.transcribe_with_gemini = orig_gem
+        st._whisper_model = orig_model
+        if orig_mod is None:
+            sys.modules.pop("faster_whisper", None)
+        else:
+            sys.modules["faster_whisper"] = orig_mod
+    assert res_vom["provider"] == "whisper" and res_vom["fallback"] is True, res_vom
+    assert not res_vom.get("whisper_skipped_loud_media"), res_vom
+    assert res_vom["english_text"].strip() == "open chrome", res_vom
+    assert calls_after_vom == 1, calls
+    assert res_blocked.get("whisper_skipped_loud_media") is True, res_blocked
+    assert res_blocked.get("english_text") == "", res_blocked
+    assert len(calls) == 1, calls
+
+
 def test_gemini_error_auto_falls_back_to_whisper():
     fake_mod, calls = _install_fake_whisper()
     orig_mod = sys.modules.get("faster_whisper")
@@ -306,6 +379,8 @@ def main() -> int:
         test_gemini_stt_in_memory_wav_16k_mono_pcm16,
         test_gemini_timeout_is_enforced,
         test_whisper_fallback_explicit_cpu_int8_and_initial_prompt,
+        test_gemini_http_options_receives_milliseconds,
+        test_voice_over_media_allows_whisper_fallback_under_loud_media,
         test_gemini_error_auto_falls_back_to_whisper,
         test_phonetic_wake_aliases,
         test_echo_lock_blocks_capture_during_tts_and_cooldown,

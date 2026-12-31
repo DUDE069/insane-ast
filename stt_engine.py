@@ -493,6 +493,19 @@ def get_whisper_cpu_threads() -> int:
     return WHISPER_DEFAULT_CPU_THREADS
 
 
+def _gemini_stt_http_timeout_ms() -> int:
+    """HTTP timeout in MILLISECONDS for google-genai HttpOptions(timeout=...).
+
+    google-genai expects milliseconds (6000, NOT 6.0 seconds). Passing 6 would
+    make every cloud STT request fail instantly.
+    """
+    seconds = min(
+        float(GEMINI_STT_TIMEOUT_SECONDS),
+        float(_MAX_GEMINI_STT_TIMEOUT_SECONDS),
+    )
+    return max(1000, int(round(seconds * 1000)))
+
+
 def _get_gemini_client(api_key: str):
     global _gemini_client, _gemini_key
     clean_key = _clean_env_value(api_key)
@@ -500,25 +513,21 @@ def _get_gemini_client(api_key: str):
         if _gemini_client is not None and _gemini_key == clean_key:
             return _gemini_client
         from google import genai  # lazy import
+        http_timeout_ms = _gemini_stt_http_timeout_ms()
         try:
             from google.genai import types
             client = genai.Client(
                 api_key=clean_key,
-                http_options=types.HttpOptions(
-                    timeout=max(
-                        1000,
-                        int(
-                            min(
-                                GEMINI_STT_TIMEOUT_SECONDS,
-                                _MAX_GEMINI_STT_TIMEOUT_SECONDS,
-                            )
-                            * 1000
-                        ),
-                    )
-                ),
+                http_options=types.HttpOptions(timeout=http_timeout_ms),
             )
         except Exception:
-            client = genai.Client(api_key=clean_key)
+            try:
+                client = genai.Client(
+                    api_key=clean_key,
+                    http_options={"timeout": http_timeout_ms},
+                )
+            except Exception:
+                client = genai.Client(api_key=clean_key)
         _gemini_client = client
         _gemini_key = clean_key
         return client
@@ -927,8 +936,14 @@ def get_stt_provider() -> str:
 
 def _short_gemini_failure_reason(exc: BaseException | None = None,
                                  fallback_text: str = "") -> str:
-    """One-word failure reason for the Live Console fallback line."""
-    msg = f"{type(exc).__name__ if exc is not None else ''} {exc or ''} {fallback_text or ''}".lower()
+    """Short failure reason for the Live Console fallback line.
+
+    Known cases collapse to one token (`timeout`, `429`, `503`, `auth`);
+    anything else keeps the exact exception class + first 60 chars of detail
+    (e.g. `ClientError: 400 INVALID_ARGUMENT ...`) instead of a vague `error`.
+    """
+    exc_str = " ".join(str(exc or "").split())
+    msg = f"{type(exc).__name__ if exc is not None else ''} {exc_str} {fallback_text or ''}".lower()
     if isinstance(exc, TimeoutError) or "timed out" in msg or "timeout" in msg:
         return "timeout"
     if isinstance(exc, _GeminiQuotaCooldownError) or any(
@@ -939,22 +954,41 @@ def _short_gemini_failure_reason(exc: BaseException | None = None,
         return "503"
     if "auth" in msg or "401" in msg or "unauthenticated" in msg:
         return "auth"
-    return "error"
+    name = type(exc).__name__ if exc is not None else ""
+    fallback_clean = " ".join(str(fallback_text or "").split())
+    if exc is not None:
+        if exc_str:
+            detail = (
+                exc_str
+                if not name or exc_str.startswith(name)
+                else f"{name}: {exc_str}"
+            )
+        else:
+            detail = fallback_clean or name
+    else:
+        detail = fallback_clean or name
+    detail = detail[:60].strip()
+    return detail or name or "GeminiError"
 
 
 def transcribe_audio(audio_np, sample_rate: int = 16000,
                      provider: str | None = None,
                      max_spk: float | None = None,
                      is_ptt: bool = False,
-                     allow_whisper_fallback: bool = True) -> dict:
+                     allow_whisper_fallback: bool = True,
+                     voice_over_media: bool = False) -> dict:
     """Transcribe speech audio: Gemini primary, seamless Whisper fallback.
 
     Quota / loud-media shields:
       * If Gemini STT is in a 429 quota cooldown, skip the cloud call entirely
         (no hammering of a quota-exhausted endpoint).
       * If `max_spk >= 0.12` (loud continuous media/movie playback) and this is
-        not a Push-to-Talk turn, never run faster_whisper fallback — return an
-        empty result silently in ~0ms instead of burning 15-30s of CPU.
+        not a Push-to-Talk turn and not `voice_over_media`, never run
+        faster_whisper fallback — return an empty result silently in ~0ms
+        instead of burning 15-30s of CPU.
+      * `voice_over_media=True` (echo-cleaned voice-over-media clips) bypasses
+        the loud-media skip so Whisper `small` may transcribe even during loud
+        speakers.
       * The `max_spk` guard only applies to the Whisper fallback path — it must
         never block a valid Gemini call that has already passed the audio_guard
         loud-media check.
@@ -1000,9 +1034,13 @@ def transcribe_audio(audio_np, sample_rate: int = 16000,
                     )
 
     # Loud-media circuit breaker blocks Whisper fallback only when Gemini
-    # is unavailable (cooldown, timeout, or auth error) AND this is not PTT.
-    # Never block a valid Gemini call that already passed audio_guard.
-    if (not is_ptt) and max_spk >= 0.12 and gemini_error:
+    # is unavailable (cooldown, timeout, or auth error), this is not PTT,
+    # and the clip is NOT an echo-cleaned voice-over-media clip. Never block
+    # a valid Gemini call that already passed audio_guard.
+    skip_loud_media = (
+        (not is_ptt) and (not voice_over_media) and max_spk >= 0.12
+    )
+    if skip_loud_media and gemini_error:
         return {
             "raw_text": "",
             "english_text": "",
@@ -1016,16 +1054,17 @@ def transcribe_audio(audio_np, sample_rate: int = 16000,
         }
 
     if not allow_whisper_fallback:
-        if gemini_error and not ((not is_ptt) and max_spk >= 0.12) and not is_ptt:
+        if gemini_error and not skip_loud_media and not is_ptt:
             # Whisper fallback disabled but Gemini also failed for a
             # reason other than the max_spk blocker (e.g. cooldown on
             # a quiet clip).  Raise so the caller knows Gemini failed.
             raise RuntimeError(
                 f"Gemini failed ({gemini_error}); Whisper fallback disabled"
             )
-        # Gemini succeeded or max_spk >= 0.12 blocker applied; Whisper
-        # fallback is simply disabled without error.  PTT bypasses the
-        # blocker entirely, so we don't raise even if Gemini failed.
+        # Gemini succeeded or the loud-media blocker applied; Whisper
+        # fallback is simply disabled without error.  PTT and
+        # voice_over_media bypass the blocker entirely, so we don't raise
+        # even if Gemini failed.
         return {
             "raw_text": "", "english_text": "", "language": "en",
             "provider": "whisper", "model": get_whisper_model_name(),

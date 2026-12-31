@@ -1924,6 +1924,249 @@ def handle_pending(cmd: str) -> bool:
     pending_action = None; return True
 
 # ========= LISTEN =========
+_IAudioCaptureClient = None
+
+
+def _get_audio_capture_client_interface():
+    """Lazily define the WASAPI IAudioCaptureClient COM interface (no startup import)."""
+    global _IAudioCaptureClient
+    if _IAudioCaptureClient is not None:
+        return _IAudioCaptureClient
+    import ctypes
+    from ctypes import HRESULT, POINTER, c_ubyte, c_uint32, c_uint64
+    from ctypes.wintypes import DWORD
+    from comtypes import COMMETHOD, GUID, IUnknown
+
+    class IAudioCaptureClient(IUnknown):
+        _iid_ = GUID("{C8ADBD64-E71E-48A0-A4DE-185C395CD317}")
+        _methods_ = (
+            COMMETHOD(
+                [],
+                HRESULT,
+                "GetBuffer",
+                (["out"], POINTER(POINTER(c_ubyte)), "ppData"),
+                (["out"], POINTER(c_uint32), "pNumFramesToRead"),
+                (["out"], POINTER(DWORD), "pdwFlags"),
+                (["out"], POINTER(c_uint64), "pu64DevicePosition"),
+                (["out"], POINTER(c_uint64), "pu64QPCPosition"),
+            ),
+            COMMETHOD([], HRESULT, "ReleaseBuffer", (["in"], c_uint32, "NumFramesRead")),
+            COMMETHOD(
+                [],
+                HRESULT,
+                "GetNextPacketSize",
+                (["out"], POINTER(c_uint32), "pNumFramesInNextPacket"),
+            ),
+        )
+
+    _IAudioCaptureClient = IAudioCaptureClient
+    return _IAudioCaptureClient
+
+
+class _SpeakerLoopbackRecorder:
+    """Lightweight lazy WASAPI loopback recorder for echo subtraction.
+
+    Only instantiated on real SpeakerMonitor playback turns, never at startup.
+    Records system-render PCM while the microphone segment is captured, then
+    returns mono float32 audio resampled to SAMPLE_RATE. Any COM/audio failure
+    returns None so the normal envelope echo guard still applies.
+    """
+
+    def __init__(self, target_rate: int = SAMPLE_RATE):
+        self._target_rate = max(1, int(target_rate or SAMPLE_RATE))
+        self._capture_rate = self._target_rate
+        self._stop_evt = threading.Event()
+        self._thread = None
+        self._chunks = []
+        self._lock = threading.Lock()
+
+    def start(self) -> bool:
+        try:
+            self._thread = threading.Thread(
+                target=self._run, name="insane-spk-loopback", daemon=True
+            )
+            self._thread.start()
+            return True
+        except Exception:
+            return False
+
+    def stop(self, timeout: float = 0.5):
+        self._stop_evt.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            try:
+                thread.join(timeout)
+            except Exception:
+                pass
+        with self._lock:
+            chunks = list(self._chunks)
+            self._chunks.clear()
+        if not chunks:
+            return None
+        try:
+            raw = np.concatenate(chunks).astype(np.float32, copy=False).reshape(-1)
+            raw = np.nan_to_num(raw, nan=0.0, posinf=0.0, neginf=0.0)
+            if raw.size == 0:
+                return None
+            if self._capture_rate != self._target_rate and raw.size > 1:
+                n_out = max(1, int(round(raw.size * self._target_rate / float(self._capture_rate))))
+                x_old = np.linspace(0.0, 1.0, raw.size, dtype=np.float64)
+                x_new = np.linspace(0.0, 1.0, n_out, dtype=np.float64)
+                raw = np.interp(x_new, x_old, raw).astype(np.float32, copy=False)
+            return raw
+        except Exception:
+            return None
+
+    def _run(self) -> None:
+        comtypes = None
+        ctypes = None
+        client = None
+        initialized = False
+        try:
+            import ctypes as _ctypes
+            import comtypes as _comtypes
+            from ctypes import cast, c_void_p
+            from pycaw.pycaw import AudioUtilities, IAudioClient
+
+            ctypes = _ctypes
+            comtypes = _comtypes
+            IAudioCaptureClient = _get_audio_capture_client_interface()
+            try:
+                comtypes.CoInitialize()
+                initialized = True
+            except Exception:
+                pass
+            dev = AudioUtilities.GetSpeakers()._dev
+            if dev is None:
+                return
+            unk = dev.Activate(IAudioClient._iid_, comtypes.CLSCTX_ALL, None)
+            client = unk.QueryInterface(IAudioClient)
+            fmt_ptr = client.GetMixFormat()
+            if not fmt_ptr:
+                return
+            fmt = fmt_ptr.contents
+            channels = max(1, int(fmt.nChannels or 1))
+            bits = int(fmt.wBitsPerSample or 32)
+            block_align = max(1, int(fmt.nBlockAlign or channels * max(1, bits // 8)))
+            self._capture_rate = max(1, int(fmt.nSamplesPerSec or self._target_rate))
+            # Shared-mode WASAPI loopback captures the default render endpoint.
+            AUDCLNT_STREAMFLAGS_LOOPBACK = 0x00020000
+            hr = client.Initialize(
+                0,
+                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                10_000_000,
+                0,
+                fmt_ptr,
+                None,
+            )
+            try:
+                ctypes.windll.ole32.CoTaskMemFree(cast(fmt_ptr, c_void_p))
+            except Exception:
+                pass
+            if hr != 0:
+                return
+            cap_unk = client.GetService(IAudioCaptureClient._iid_)
+            cap = cap_unk.QueryInterface(IAudioCaptureClient)
+            client.Start()
+            while not self._stop_evt.is_set():
+                try:
+                    next_size = int(cap.GetNextPacketSize())
+                except Exception:
+                    break
+                if next_size <= 0:
+                    self._stop_evt.wait(0.015)
+                    continue
+                nframes = 0
+                try:
+                    data_ptr, nframes, flags, _dpos, _qpc = cap.GetBuffer()
+                    nframes = int(nframes or 0)
+                    if nframes <= 0:
+                        continue
+                    if (flags & 0x2) or not data_ptr:
+                        mono = np.zeros(nframes, dtype=np.float32)
+                    else:
+                        raw = ctypes.string_at(data_ptr, nframes * block_align)
+                        if bits == 32:
+                            arr = np.frombuffer(raw, dtype="<f4").astype(np.float32, copy=False)
+                        elif bits == 16:
+                            arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+                        elif bits == 24:
+                            b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+                            vals = (
+                                b[:, 0].astype(np.int32)
+                                | (b[:, 1].astype(np.int32) << 8)
+                                | (b[:, 2].astype(np.int32) << 16)
+                            )
+                            vals = np.where(vals >= 0x800000, vals - 0x1000000, vals)
+                            arr = vals.astype(np.float32) / 8388608.0
+                        else:
+                            arr = np.frombuffer(raw, dtype=np.uint8).astype(np.float32) / 255.0
+                        avail = arr.size // channels
+                        if avail <= 0:
+                            continue
+                        arr = arr[: avail * channels].reshape(avail, channels)
+                        mono = (
+                            arr.mean(axis=1).astype(np.float32)
+                            if channels > 1
+                            else arr.reshape(-1).astype(np.float32)
+                        )
+                    with self._lock:
+                        self._chunks.append(mono.copy())
+                finally:
+                    try:
+                        cap.ReleaseBuffer(int(nframes))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        finally:
+            try:
+                if client is not None:
+                    client.Stop()
+            except Exception:
+                pass
+            if initialized and comtypes is not None:
+                try:
+                    comtypes.CoUninitialize()
+                except Exception:
+                    pass
+
+
+def _start_speaker_loopback_recorder(monitor):
+    """Start a real WASAPI loopback recorder only for the real SpeakerMonitor."""
+    if monitor is None:
+        return None
+    try:
+        import audio_guard
+        if not isinstance(monitor, audio_guard.SpeakerMonitor):
+            return None
+    except Exception:
+        return None
+    try:
+        rec = _SpeakerLoopbackRecorder(SAMPLE_RATE)
+        return rec if rec.start() else None
+    except Exception:
+        return None
+
+
+def _align_loopback_audio_to_mic(spk_audio, mic_len: int):
+    """Pad/trim loopback PCM so it lines up with the captured mic segment."""
+    if spk_audio is None or mic_len <= 0:
+        return None
+    try:
+        arr = np.asarray(spk_audio, dtype=np.float32).reshape(-1)
+    except Exception:
+        return None
+    if arr.size == 0:
+        return None
+    arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+    if arr.size < mic_len:
+        arr = np.pad(arr, (mic_len - arr.size, 0), mode="constant")
+    elif arr.size > mic_len:
+        arr = arr[-mic_len:]
+    return arr.astype(np.float32, copy=False)
+
+
 def _env_float(name: str, default: float, low: float, high: float) -> float:
     raw = os.getenv(name, "").strip()
     if not raw:
@@ -2007,6 +2250,9 @@ def _capture_voiced_segment(
     live_state = {"seq": 0, "inflight": False, "last_ts": 0.0}
     live_lock = threading.Lock()
     preview_fn = live_preview_fn or stt_engine.transcribe_partial_gemini
+    loopback_attempted = False
+    loopback_rec = None
+    spk_loopback_pcm = None
 
     def _cur_bleed_baseline() -> float:
         if not bleed_samples:
@@ -2110,6 +2356,14 @@ def _capture_voiced_segment(
                     continue
                 rms = float(np.sqrt(np.mean(chunk ** 2)))
                 spk_level = float(monitor.sample_acoustic_level()) if monitor is not None else 0.0
+                if (
+                    not loopback_attempted
+                    and monitor is not None
+                    and echo_mode != "off"
+                    and spk_level >= 0.01
+                ):
+                    loopback_attempted = True
+                    loopback_rec = _start_speaker_loopback_recorder(monitor)
                 if monitor is not None and echo_mode != "off":
                     import audio_guard
                     eff_threshold = audio_guard.compute_adaptive_threshold(
@@ -2189,6 +2443,11 @@ def _capture_voiced_segment(
         _user_speaking = False
         with live_lock:
             live_state["seq"] += 1
+        if loopback_rec is not None:
+            try:
+                spk_loopback_pcm = loopback_rec.stop()
+            except Exception:
+                spk_loopback_pcm = None
         _invalidate_listen_turn_id(my_turn)
         terminate_live_transcript()
         if started:
@@ -2196,12 +2455,21 @@ def _capture_voiced_segment(
 
     if not started or not chunks:
         return None
+    audio_np_raw = np.concatenate(chunks).flatten().astype(np.float32)
     bleed_baseline_val = _cur_bleed_baseline()
     voiced_p90_val = 0.0
     max_spk_val = max(spk_env) if spk_env else 0.0
+    echo_applied = False
+    voice_over_media = False
+    cleaned_audio_arr = None
     if monitor is not None and echo_mode != "off" and mic_env:
         import audio_guard
         voiced_p90_val = audio_guard.compute_voiced_p90(voiced_mic_env or mic_env)
+        spk_audio_ref = None
+        if max_spk_val >= 0.01 and spk_loopback_pcm is not None:
+            spk_audio_ref = _align_loopback_audio_to_mic(
+                spk_loopback_pcm, int(audio_np_raw.size)
+            )
         verdict = audio_guard.classify_speaker_bleed(
             mic_env,
             spk_env,
@@ -2212,35 +2480,88 @@ def _capture_voiced_segment(
             bleed_baseline=bleed_baseline_val,
             max_spk=max_spk_val,
             is_ptt=is_ptt,
+            mic_audio=audio_np_raw,
+            spk_audio=spk_audio_ref,
+            sample_rate=SAMPLE_RATE,
         )
-        if verdict.get("is_bleed"):
+        raw_cleaned = None
+        if isinstance(verdict, dict):
+            if "cleaned_mic" in verdict:
+                raw_cleaned = verdict.get("cleaned_mic")
+            else:
+                raw_cleaned = verdict.get("cleaned_audio")
+            echo_info = verdict.get("echo")
+            if isinstance(echo_info, dict):
+                echo_applied = bool(echo_info.get("applied"))
+                voice_over_media = bool(
+                    verdict.get("voice_over_media")
+                    or echo_info.get("voice_over_media")
+                )
+            else:
+                # Support test/fake verdicts that return cleaned PCM directly.
+                voice_over_media = bool(verdict.get("voice_over_media"))
+                cleaned_returned = (
+                    "cleaned_mic" in verdict
+                    or (raw_cleaned is not None and raw_cleaned is not audio_np_raw)
+                )
+                echo_applied = bool(
+                    cleaned_returned
+                    or (spk_audio_ref is not None and raw_cleaned is not None)
+                )
+        else:
+            verdict = {}
+        should_discard = bool(verdict.get("is_bleed"))
+        discard_reason = str(verdict.get("reason") or "echo_guard")
+        # Pure media clip: loopback echo subtraction ran but left no near-field
+        # speech. Drop before any Gemini/Whisper call.
+        if (not should_discard) and echo_applied and not voice_over_media:
+            should_discard = True
+            discard_reason = "media_only_echo_cancelled"
+        if should_discard:
             _last_capture_meta = {
                 "turn_id": my_turn,
                 "discarded_echo": True,
                 "discarded_speaker": True,
                 "max_spk": max_spk_val,
                 "max_spk_ts": time.monotonic(),
+                "voice_over_media": False,
+                "echo_applied": bool(echo_applied),
             }
             # Phase 2: loud-media circuit breaker — one clean GATE BLOCKED trace
             # line, zero Gemini call and zero Whisper CPU burn.
-            if verdict.get("reason") == "loud_media_bleed":
+            if discard_reason in ("loud_media_bleed", "media_only_echo_cancelled"):
                 try:
                     trace_logger.trace(
                         "GATE",
-                        f"BLOCKED reason=loud_media_bleed max_spk={max_spk_val:.3f} "
+                        f"BLOCKED reason={discard_reason} max_spk={max_spk_val:.3f} "
                         f"p90={voiced_p90_val:.3f} base={bleed_baseline_val:.3f}",
                     )
                 except Exception:
                     pass
-            log(
-                "ECHO_GUARD",
-                f"Ignoring speaker playback ({verdict['reason']} "
-                f"spk={verdict['spk_med']:.3f} mic={verdict['mic_med']:.3f} "
-                f"p90={verdict.get('voiced_p90', 0.0):.3f} base={verdict.get('bleed_baseline', 0.0):.3f} "
-                f"corr={verdict['corr']:.2f})",
-            )
+            try:
+                log(
+                    "ECHO_GUARD",
+                    f"Ignoring speaker playback ({discard_reason} "
+                    f"spk={float(verdict.get('spk_med', 0.0) or 0.0):.3f} "
+                    f"mic={float(verdict.get('mic_med', 0.0) or 0.0):.3f} "
+                    f"p90={float(verdict.get('voiced_p90', 0.0) or 0.0):.3f} "
+                    f"base={float(verdict.get('bleed_baseline', 0.0) or 0.0):.3f} "
+                    f"corr={float(verdict.get('corr', 0.0) or 0.0):.2f})",
+                )
+            except Exception:
+                pass
             _bridge_set_state("idle", speaker="none", audio_level=0.0, status_text="")
             return None
+        if echo_applied and voice_over_media and raw_cleaned is not None:
+            try:
+                cleaned_np = np.asarray(raw_cleaned, dtype=np.float32).reshape(-1)
+                cleaned_np = np.nan_to_num(
+                    cleaned_np, nan=0.0, posinf=1.0, neginf=-1.0
+                )
+                if cleaned_np.size > 0:
+                    cleaned_audio_arr = cleaned_np
+            except Exception:
+                cleaned_audio_arr = None
     _last_capture_meta = {
         "turn_id": my_turn,
         "discarded_echo": False,
@@ -2248,10 +2569,18 @@ def _capture_voiced_segment(
         "max_spk_ts": time.monotonic(),
         "voiced_p90": voiced_p90_val,
         "bleed_baseline": bleed_baseline_val,
+        "voice_over_media": bool(cleaned_audio_arr is not None),
+        "echo_applied": bool(echo_applied),
     }
-    audio_np = np.concatenate(chunks).flatten().astype(np.float32)
-    audio_np = stt_engine.trim_voiced_audio(audio_np, SAMPLE_RATE)
+    if cleaned_audio_arr is not None:
+        _last_capture_meta["cleaned_mic"] = cleaned_audio_arr
+    audio_source = cleaned_audio_arr if cleaned_audio_arr is not None else audio_np_raw
+    audio_np = stt_engine.trim_voiced_audio(audio_source, SAMPLE_RATE)
     if audio_np.size < int(SAMPLE_RATE * 0.15) or np.abs(audio_np).max() < 0.003:
+        if cleaned_audio_arr is not None:
+            _last_capture_meta["discarded_echo"] = True
+            _last_capture_meta["voice_over_media"] = False
+            log("ECHO_GUARD", "Echo-cleaned clip left no usable speech; dropping before STT")
         return None
     return audio_np
 
@@ -2385,11 +2714,14 @@ def listen_once(timeout: int = 12, allow_continuation: bool = True,
         live_preview = _last_live_preview_by_turn.pop(capture_turn_id, "")
 
         _bridge_set_state("thinking", speaker="none", audio_level=0.0, status_text="")
+        capture_voice_over_media = bool(_last_capture_meta.get("voice_over_media"))
+        capture_max_spk = float(_last_capture_meta.get("max_spk", 0.0) or 0.0)
         result = stt_engine.transcribe_audio(
             audio_np,
             SAMPLE_RATE,
-            max_spk=float(_last_capture_meta.get("max_spk", 0.0) or 0.0),
+            max_spk=capture_max_spk,
             is_ptt=is_ptt,
+            voice_over_media=capture_voice_over_media,
         )
         command_text, lang = stt_engine.resolve_command_text(result)
         raw_heard = str(result.get("raw_text") or command_text or "").strip()
@@ -2403,7 +2735,13 @@ def listen_once(timeout: int = 12, allow_continuation: bool = True,
                 f"Partial/final mismatch (turn={capture_turn_id} dur={dur_s:.2f}s "
                 f"partial={live_preview!r} final={raw_heard!r}); retrying full pass",
             )
-            retry_res = stt_engine.transcribe_audio(audio_np, SAMPLE_RATE)
+            retry_res = stt_engine.transcribe_audio(
+                audio_np,
+                SAMPLE_RATE,
+                max_spk=capture_max_spk,
+                is_ptt=is_ptt,
+                voice_over_media=capture_voice_over_media,
+            )
             retry_cmd, retry_lang = stt_engine.resolve_command_text(retry_res)
             retry_raw = str(retry_res.get("raw_text") or retry_cmd or "").strip()
             if len(retry_raw.split()) >= 2:
@@ -2451,7 +2789,15 @@ def listen_once(timeout: int = 12, allow_continuation: bool = True,
                 )
                 if cont_audio is not None:
                     _bridge_set_state("thinking", speaker="none", audio_level=0.0, status_text="")
-                    res2 = stt_engine.transcribe_audio(cont_audio, SAMPLE_RATE)
+                    cont_voice_over_media = bool(_last_capture_meta.get("voice_over_media"))
+                    cont_max_spk = float(_last_capture_meta.get("max_spk", 0.0) or 0.0)
+                    res2 = stt_engine.transcribe_audio(
+                        cont_audio,
+                        SAMPLE_RATE,
+                        max_spk=cont_max_spk,
+                        is_ptt=is_ptt,
+                        voice_over_media=cont_voice_over_media,
+                    )
                     cmd2, lang2 = stt_engine.resolve_command_text(res2)
                     raw2 = str(res2.get("raw_text") or cmd2 or "").strip()
                     if raw2 or cmd2:
@@ -4088,6 +4434,24 @@ def _speaker_playback_is_loud(threshold: float = 0.15) -> bool:
     return fresh and max_spk >= threshold
 
 
+def _should_realtime_auto_yield(
+    *, ptt_turn: bool, echo_lock_active: bool = False
+) -> bool:
+    """Return True only when fullscreen apps should pause background listening.
+
+    Active media playback alone (max_spk >= 0.08) must not starve the capture
+    loop: audio_guard needs those turns to detect near-field voice-over-media
+    (including when speaker echo subtraction is active). Fullscreen games/videos
+    still pause cleanly; PTT and Command Bar bypass this path.
+    """
+    if ptt_turn or not resource_guard.REALTIME_AUTO_YIELD:
+        return False
+    try:
+        return bool(resource_guard.is_fullscreen_foreground())
+    except Exception:
+        return False
+
+
 def assistant_main_loop():
     global free_commands_left, wake_word_use_count, silent_mode
     global listening_active, pending_action, assistant_enabled, private_mode
@@ -4106,22 +4470,17 @@ def assistant_main_loop():
             if not assistant_enabled:
                 time.sleep(0.3); continue
 
-            # Phase 1: fullscreen / loud-media auto-yield.  Keep hotkeys +
-            # Notch responsive, but reduce capture cadence and skip non-essential
-            # background checks while a movie/game/presentation is fullscreen or
-            # sustained loud speaker playback is detected.  Never yield during a
-            # Push-to-Talk turn.
+            # Phase 1: fullscreen-only auto-yield.  Keep hotkeys + Notch
+            # responsive and pause cleanly for fullscreen games/videos, while
+            # non-fullscreen media playback keeps listening so voice-over-media
+            # turns are not starved by REALTIME_AUTO_YIELD.  Never yield during
+            # a Push-to-Talk turn; Ctrl+Shift+Space / Command Bar stay instant.
             ptt_turn = consume_ptt()
             echo_lock_active = (
                 stt_engine.is_tts_active() or stt_engine.is_capture_blocked()
             )
-            if (
-                not ptt_turn
-                and resource_guard.REALTIME_AUTO_YIELD
-                and (
-                    resource_guard.is_fullscreen_foreground()
-                    or (not echo_lock_active and _speaker_playback_is_loud(0.15))
-                )
+            if _should_realtime_auto_yield(
+                ptt_turn=ptt_turn, echo_lock_active=echo_lock_active
             ):
                 now = time.monotonic()
                 if (

@@ -330,6 +330,102 @@ def test_audio_guard_smart_rules_calibration() -> None:
     assert v_speech["is_bleed"] is False, v_speech
 
 
+def test_echo_cancellation_music_bleed_vs_voice_over_media() -> None:
+    """Delayed speaker music is blocked; music + louder near-field voice passes."""
+    import audio_guard as ag
+
+    sr = 16000
+    n = int(sr * 0.8)
+    t = np.arange(n, dtype=np.float64) / sr
+    music = (
+        0.16 * np.sin(2 * np.pi * 220 * t)
+        + 0.11 * np.sin(2 * np.pi * 330 * t)
+        + 0.07 * np.sin(2 * np.pi * 440 * t)
+        + 0.04 * np.sin(2 * np.pi * 660 * t)
+    ) * (0.75 + 0.25 * np.sin(2 * np.pi * 2.5 * t))
+    delay = int(0.07 * sr)
+    music_bleed = np.zeros(n)
+    music_bleed[delay:] = 0.55 * music[:-delay]
+    mic_music = music_bleed + 0.002 * np.random.default_rng(7).standard_normal(n)
+
+    def _frame_env(x: np.ndarray, frames: int = 12) -> list[float]:
+        step = max(1, len(x) // frames)
+        return [
+            float(np.sqrt(np.mean(x[i * step : (i + 1) * step] ** 2)))
+            for i in range(frames)
+        ]
+
+    # 1) Delayed speaker music only -> suppressed, voice_over_media=False, blocked.
+    cleaned_music, info_music = ag.suppress_speaker_echo(mic_music, music, sr)
+    assert info_music["applied"] is True, info_music
+    assert info_music["voice_over_media"] is False, info_music
+    assert info_music["residual_ratio"] < 0.25, info_music
+    assert abs(float(info_music["lag_ms"]) - 70.0) <= 1.0, info_music
+    verdict_music = ag.classify_speaker_bleed(
+        _frame_env(mic_music),
+        _frame_env(music),
+        mode="smart",
+        max_spk=0.25,
+        bleed_baseline=0.01,
+        mic_audio=mic_music,
+        spk_audio=music,
+        sample_rate=sr,
+    )
+    assert verdict_music["is_bleed"] is True, verdict_music
+    assert verdict_music["reason"] == "loud_media_bleed", verdict_music
+    assert verdict_music["voice_over_media"] is False, verdict_music
+    assert ag.is_loud_media_bleed(
+        max_spk=0.25,
+        bleed_baseline=0.01,
+        mic_audio=mic_music,
+        spk_audio=music,
+        sample_rate=sr,
+        voice_over_media=verdict_music["voice_over_media"],
+    ) is True
+
+    # 2) Delayed speaker music + louder near-field user voice -> music attenuated, passes.
+    voice = np.zeros(n)
+    start = int(0.20 * sr)
+    end = int(0.62 * sr)
+    tv = t[start:end] - t[start]
+    env = np.sin(np.pi * tv / (tv[-1] + 1e-9)) ** 0.7
+    voice[start:end] = 0.42 * env * (
+        np.sin(2 * np.pi * 140 * tv)
+        + 0.6 * np.sin(2 * np.pi * 280 * tv)
+        + 0.35 * np.sin(2 * np.pi * 560 * tv)
+    )
+    mic_mix = mic_music + voice
+    cleaned_mix, info_mix = ag.suppress_speaker_echo(mic_mix, music, sr)
+    assert info_mix["applied"] is True, info_mix
+    assert info_mix["voice_over_media"] is True, info_mix
+    assert info_mix["reduction_db"] > 0.0, info_mix
+    tail = slice(int(0.66 * sr), n)
+    mic_tail_rms = float(np.sqrt(np.mean(mic_mix[tail] ** 2)))
+    cleaned_tail_rms = float(np.sqrt(np.mean(np.asarray(cleaned_mix, dtype=np.float64)[tail] ** 2)))
+    assert cleaned_tail_rms < mic_tail_rms * 0.5, (cleaned_tail_rms, mic_tail_rms)
+    verdict_mix = ag.classify_speaker_bleed(
+        _frame_env(mic_mix),
+        _frame_env(music),
+        mode="smart",
+        max_spk=0.25,
+        bleed_baseline=0.01,
+        mic_audio=mic_mix,
+        spk_audio=music,
+        sample_rate=sr,
+    )
+    assert verdict_mix["is_bleed"] is False, verdict_mix
+    assert verdict_mix["reason"] == "voice_over_media", verdict_mix
+    assert verdict_mix["voice_over_media"] is True, verdict_mix
+    assert ag.is_loud_media_bleed(
+        max_spk=0.25,
+        bleed_baseline=0.01,
+        mic_audio=mic_mix,
+        spk_audio=music,
+        sample_rate=sr,
+        voice_over_media=verdict_mix["voice_over_media"],
+    ) is False
+
+
 def main() -> int:
     tests = [
         test_audio_guard_pure_math_and_bleed_classification,
@@ -337,6 +433,7 @@ def main() -> int:
         test_capture_ignores_speaker_bleed_and_preserves_human_voice,
         test_post_stt_playback_chatter_guard,
         test_audio_guard_smart_rules_calibration,
+        test_echo_cancellation_music_bleed_vs_voice_over_media,
     ]
     for fn in tests:
         fn()

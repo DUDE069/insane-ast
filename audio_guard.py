@@ -245,6 +245,215 @@ def classify_playback_chatter(
     return {"ignore": True, "reason": "playback_chatter"}
 
 
+def _rms_np(x: Any) -> float:
+    import numpy as np
+
+    if x.size == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(np.square(x, dtype=np.float64))))
+
+
+def suppress_speaker_echo(
+    mic: Any,
+    spk: Any,
+    sample_rate: int = 16000,
+) -> tuple[Any, dict[str, Any]]:
+    """Fast pure-numpy linear echo cancellation + gentle STFT spectral subtraction.
+
+    Returns ``(cleaned_mic, info)`` where ``info`` has ``applied``,
+    ``residual_ratio``, ``voice_over_media`` plus diagnostic fields
+    (``residual_rms``, ``noise_floor``, ``reduction_db``, ``alpha``, ``lag_ms``).
+    """
+    import numpy as np
+
+    empty_info = {"applied": False, "residual_ratio": 1.0, "voice_over_media": False}
+
+    def _to_1d(a: Any) -> Any:
+        if a is None:
+            return np.zeros(0, dtype=np.float64)
+        arr = np.asarray(a, dtype=np.float64)
+        if arr.ndim != 1:
+            arr = arr.reshape(-1)
+        if not np.isfinite(arr).all():
+            arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+        return arr
+
+    spk_arr = _to_1d(spk)
+    if spk_arr.size == 0 or float(np.max(np.abs(spk_arr))) < 0.01:
+        return mic, dict(empty_info)
+
+    mic_arr = _to_1d(mic)
+    n = int(mic_arr.size)
+    if n == 0:
+        return mic, dict(empty_info)
+
+    sr = max(1, int(sample_rate or 16000))
+
+    # Match speaker reference to mic length: trim if longer, linear-resample if shorter.
+    if spk_arr.size > n:
+        spk_arr = spk_arr[:n]
+    elif spk_arr.size < n:
+        spk_arr = np.interp(
+            np.linspace(0.0, float(spk_arr.size - 1), n, dtype=np.float64),
+            np.arange(spk_arr.size, dtype=np.float64),
+            spk_arr,
+        )
+
+    mic_mean = float(np.mean(mic_arr))
+    mic_c = mic_arr - mic_mean
+    spk_mean = float(np.mean(spk_arr))
+    spk_c = spk_arr - spk_mean
+
+    # FFT cross-correlation, lag search in [-40ms, +260ms].
+    max_neg = max(1, int(round(0.040 * sr)))
+    max_pos = max(1, int(round(0.260 * sr)))
+    dec = 4 if n >= 4096 else 1
+    if dec > 1:
+        nd = n // dec
+        mic_d = mic_c[: nd * dec].reshape(nd, dec).mean(axis=1)
+        spk_d = spk_c[: nd * dec].reshape(nd, dec).mean(axis=1)
+        neg_d = max(1, max_neg // dec)
+        pos_d = max(1, max_pos // dec)
+    else:
+        nd = n
+        mic_d = mic_c
+        spk_d = spk_c
+        neg_d = max_neg
+        pos_d = max_pos
+    fft_n = 1 << int(np.ceil(np.log2(max(2, nd + max(neg_d, pos_d) + 1))))
+    mic_f = np.fft.rfft(mic_d, fft_n)
+    spk_f = np.fft.rfft(spk_d, fft_n)
+    xcorr = np.fft.irfft(mic_f * np.conj(spk_f), fft_n)
+    lag_vals = np.arange(-neg_d, pos_d + 1, dtype=np.int64)
+    lag_idx = np.mod(lag_vals, fft_n)
+    coarse_lag = int(lag_vals[int(np.argmax(xcorr[lag_idx]))]) * dec
+
+    # Refine exact lag around the coarse FFT peak via direct dot on a bounded window.
+    lo_exact = max(-max_neg, coarse_lag - dec)
+    hi_exact = min(max_pos, coarse_lag + dec)
+    best_score = -1.0
+    best_lag = coarse_lag
+    for cand in range(lo_exact, hi_exact + 1):
+        if cand >= 0:
+            m_end = min(n, cand + 32768)
+            score = float(np.dot(mic_c[cand:m_end], spk_c[: m_end - cand]))
+        else:
+            k = -cand
+            m_end = min(n - k, 32768)
+            score = float(np.dot(mic_c[:m_end], spk_c[k : k + m_end]))
+        if score > best_score:
+            best_score = score
+            best_lag = cand
+    if best_score < 0.0:
+        best_lag = max(lo_exact, min(hi_exact, coarse_lag))
+
+    # spk_aligned[t] = spk[t - best_lag]
+    spk_aligned = np.zeros(n, dtype=np.float64)
+    if best_lag >= 0:
+        if best_lag < n:
+            spk_aligned[best_lag:] = spk_c[: n - best_lag]
+    else:
+        shift = -best_lag
+        if shift < n:
+            spk_aligned[: n - shift] = spk_c[shift:]
+
+    denom = float(np.dot(spk_aligned, spk_aligned)) + 1e-8
+    alpha = float(np.dot(mic_c, spk_aligned) / denom)
+    alpha = max(0.0, min(2.5, alpha))
+    linear_res = mic_c - alpha * spk_aligned
+
+    # Gentle STFT spectral subtraction (512 Hann window, 256 hop) on linear residual.
+    fft_n_stft = 512
+    hop = 256
+    win = np.hanning(fft_n_stft + 1)[:-1].astype(np.float32)
+    pad_left = hop
+    pad_right = hop + hop
+    src = np.pad(linear_res, (pad_left, pad_right), mode="constant")
+    rem = (src.size - fft_n_stft) % hop
+    if rem:
+        src = np.pad(src, (0, hop - rem), mode="constant")
+    n_frames = 1 + (src.size - fft_n_stft) // hop
+    n_blocks = n_frames + 1
+    src_blocks = src.reshape(n_blocks, hop)
+    frames = np.concatenate((src_blocks[:-1], src_blocks[1:]), axis=1).astype(np.float32, copy=False)
+    spec = np.fft.rfft(frames * win, axis=1)
+    mag = np.abs(spec)
+
+    # Stationary per-bin floor plus small speaker-reverb reference (kept gentle).
+    if n_frames >= 4:
+        k_floor = int(0.15 * (n_frames - 1))
+        floor_mag = np.partition(mag, k_floor, axis=0)[k_floor]
+    else:
+        floor_mag = np.min(mag, axis=0)
+    spk_src = np.pad(alpha * spk_aligned, (pad_left, pad_right), mode="constant")
+    spilled = src.size - spk_src.size
+    if spilled > 0:
+        spk_src = np.pad(spk_src, (0, spilled), mode="constant")
+    spk_blocks = spk_src[: src.size].reshape(n_blocks, hop)
+    spk_frames = np.concatenate((spk_blocks[:-1], spk_blocks[1:]), axis=1).astype(np.float32, copy=False)
+    spk_mag = np.abs(np.fft.rfft(spk_frames * win, axis=1))
+    reverb_ref = 0.12 * spk_mag
+    noise_mag = np.maximum(floor_mag[None, :], reverb_ref)
+    gamma = 0.75
+    gain = np.maximum(0.35, (mag - gamma * noise_mag) / (mag + 1e-9))
+    cleaned_frames = np.fft.irfft(spec * gain, n=fft_n_stft, axis=1) * win
+
+    # Vectorized overlap-add for 50% overlap: each 256-block gets 2 contributions.
+    blocks = np.zeros((n_blocks, hop), dtype=np.float32)
+    blocks[:n_frames] += cleaned_frames[:, :hop]
+    blocks[1:] += cleaned_frames[:, hop:fft_n_stft]
+    win_norm = float(np.mean(win[:hop] * win[:hop] + win[hop:] * win[hop:]))
+    out = blocks.reshape(-1).astype(np.float64) / max(win_norm, 1e-6)
+    cleaned = out[pad_left : pad_left + n] + mic_mean
+    cleaned = cleaned.astype(mic_arr.dtype, copy=False)
+
+    mic_rms = _rms_np(mic_c)
+    res_rms = _rms_np(cleaned - mic_mean)
+    residual_ratio = float(res_rms / (mic_rms + 1e-12))
+    if mic_rms > 1e-9 and res_rms > 1e-9:
+        reduction_db = float(20.0 * math.log10(mic_rms / res_rms))
+    else:
+        reduction_db = 0.0
+
+    # Frame RMS stats of cleaned residual to detect surviving near-field speech.
+    if n >= fft_n_stft:
+        n_fr = 1 + (n - fft_n_stft) // hop
+        res_c = cleaned - mic_mean
+        cs = np.concatenate((np.zeros(1, dtype=np.float64), np.cumsum(res_c * res_c)))
+        starts = np.arange(n_fr, dtype=np.int64) * hop
+        frms = np.sqrt(np.maximum(0.0, cs[starts + fft_n_stft] - cs[starts]) / fft_n_stft)
+        k_lo = int(0.10 * (n_fr - 1))
+        noise_floor = max(1e-6, float(np.partition(frms, k_lo)[k_lo]))
+        active_fr = frms[frms > noise_floor * 1.5]
+        if active_fr.size == 0:
+            residual_p90 = 0.0
+        else:
+            k_hi = int(0.90 * (active_fr.size - 1))
+            residual_p90 = float(np.partition(active_fr, k_hi)[k_hi])
+    else:
+        noise_floor = max(1e-6, res_rms * 0.1)
+        residual_p90 = res_rms
+
+    bleed_ref = 0.06 * alpha * _rms_np(spk_aligned)
+    voice_over_media = bool(
+        residual_p90 >= max(noise_floor * 2.0, bleed_ref * 1.5)
+        and residual_p90 > 1e-4
+    )
+
+    info = {
+        "applied": True,
+        "residual_ratio": residual_ratio,
+        "voice_over_media": voice_over_media,
+        "residual_rms": res_rms,
+        "noise_floor": noise_floor,
+        "residual_p90": residual_p90,
+        "reduction_db": reduction_db,
+        "alpha": alpha,
+        "lag_ms": 1000.0 * best_lag / float(sr),
+    }
+    return cleaned, info
+
+
 def classify_speaker_bleed(
     mic_env: list[float],
     spk_env: list[float],
@@ -256,6 +465,9 @@ def classify_speaker_bleed(
     bleed_baseline: float = 0.0,
     max_spk: float | None = None,
     is_ptt: bool = False,
+    mic_audio: Any = None,
+    spk_audio: Any = None,
+    sample_rate: int = 16000,
 ) -> dict[str, Any]:
     """Classify whether captured mic envelope is speaker bleed vs real near-field speech.
 
@@ -267,6 +479,23 @@ def classify_speaker_bleed(
     """
     eff_mode = (mode or get_speaker_echo_mode()).strip().lower()
     n = min(len(mic_env), len(spk_env))
+    cleaned_audio = mic_audio
+    voice_over_media = False
+    echo_info: dict[str, Any] | None = None
+    echo_gate = False
+    if (
+        eff_mode != "off"
+        and mic_audio is not None
+        and spk_audio is not None
+    ):
+        cleaned_audio, echo_info = suppress_speaker_echo(mic_audio, spk_audio, sample_rate)
+        voice_over_media = bool(echo_info.get("voice_over_media"))
+        echo_gate = True
+    echo_fields = {
+        "cleaned_audio": cleaned_audio,
+        "voice_over_media": voice_over_media,
+        "echo": echo_info,
+    }
     if eff_mode == "off" or n == 0:
         return {
             "is_bleed": False,
@@ -277,6 +506,7 @@ def classify_speaker_bleed(
             "spk_med": 0.0,
             "voiced_p90": 0.0,
             "bleed_baseline": max(0.0, float(bleed_baseline or 0.0)),
+            **echo_fields,
         }
 
     pairs = [
@@ -294,6 +524,7 @@ def classify_speaker_bleed(
             "spk_med": 0.0,
             "voiced_p90": 0.0,
             "bleed_baseline": max(0.0, float(bleed_baseline or 0.0)),
+            **echo_fields,
         }
 
     m_act = [p[0] for p in pairs]
@@ -311,23 +542,54 @@ def classify_speaker_bleed(
         float(max_spk) if max_spk is not None else float(max_spk_env)
     )
 
+    # Media-bleed gate evaluates AFTER echo subtraction: when near-field speech
+    # survives (voice_over_media=True), PASS and hand back echo-cleaned audio.
+    if echo_gate and eff_mode == "smart" and voice_over_media:
+        return {
+            "is_bleed": False,
+            "reason": "voice_over_media",
+            "active_fraction": active_fraction,
+            "corr": corr,
+            "mic_med": mic_med,
+            "spk_med": spk_med,
+            "voiced_p90": eff_p90,
+            "bleed_baseline": eff_baseline,
+            **echo_fields,
+        }
+
     # Loud-media circuit breaker (Phase 2): during sustained loud playback
     # (max_spk >= 0.16, smart mode, not Push-to-Talk), only allow a near-field
     # voice burst that is clearly above the bleed baseline AND uncorrelated with
-    # the speaker envelope. Everything else is blocked before STT/Whisper.
+    # the speaker envelope. With echo audio supplied, block ONLY when
+    # subtraction cancels the clip down to background noise.
     if effective_max_spk >= 0.16 and not is_ptt and eff_mode == "smart":
-        p90_floor = max(0.012, eff_baseline * 3.5)
-        if not (eff_p90 >= p90_floor and corr < 0.30):
-            return {
-                "is_bleed": True,
-                "reason": "loud_media_bleed",
-                "active_fraction": active_fraction,
-                "corr": corr,
-                "mic_med": mic_med,
-                "spk_med": spk_med,
-                "voiced_p90": eff_p90,
-                "bleed_baseline": eff_baseline,
-            }
+        if echo_gate:
+            if not voice_over_media:
+                return {
+                    "is_bleed": True,
+                    "reason": "loud_media_bleed",
+                    "active_fraction": active_fraction,
+                    "corr": corr,
+                    "mic_med": mic_med,
+                    "spk_med": spk_med,
+                    "voiced_p90": eff_p90,
+                    "bleed_baseline": eff_baseline,
+                    **echo_fields,
+                }
+        else:
+            p90_floor = max(0.012, eff_baseline * 3.5)
+            if not (eff_p90 >= p90_floor and corr < 0.30):
+                return {
+                    "is_bleed": True,
+                    "reason": "loud_media_bleed",
+                    "active_fraction": active_fraction,
+                    "corr": corr,
+                    "mic_med": mic_med,
+                    "spk_med": spk_med,
+                    "voiced_p90": eff_p90,
+                    "bleed_baseline": eff_baseline,
+                    **echo_fields,
+                }
 
     if eff_mode == "strict":
         if active_fraction >= 0.40 and max_spk_env >= 0.018:
@@ -340,6 +602,7 @@ def classify_speaker_bleed(
                 "spk_med": spk_med,
                 "voiced_p90": eff_p90,
                 "bleed_baseline": eff_baseline,
+                **echo_fields,
             }
         return {
             "is_bleed": False,
@@ -350,6 +613,7 @@ def classify_speaker_bleed(
             "spk_med": spk_med,
             "voiced_p90": eff_p90,
             "bleed_baseline": eff_baseline,
+            **echo_fields,
         }
 
     # 'smart' mode:
@@ -365,6 +629,7 @@ def classify_speaker_bleed(
             "spk_med": spk_med,
             "voiced_p90": eff_p90,
             "bleed_baseline": eff_baseline,
+            **echo_fields,
         }
 
     # Rule B: True acoustic bleed only (no hardcoded 0.0035 floor guillotine):
@@ -379,6 +644,7 @@ def classify_speaker_bleed(
             "spk_med": spk_med,
             "voiced_p90": eff_p90,
             "bleed_baseline": eff_baseline,
+            **echo_fields,
         }
 
     # 2. Flat, steady speaker bleed with zero speech burst above ambient bleed baseline.
@@ -392,6 +658,7 @@ def classify_speaker_bleed(
             "spk_med": spk_med,
             "voiced_p90": eff_p90,
             "bleed_baseline": eff_baseline,
+            **echo_fields,
         }
 
     return {
@@ -403,6 +670,7 @@ def classify_speaker_bleed(
         "spk_med": spk_med,
         "voiced_p90": eff_p90,
         "bleed_baseline": eff_baseline,
+        **echo_fields,
     }
 
 
@@ -414,18 +682,27 @@ def is_loud_media_bleed(
     bleed_baseline: float = 0.0,
     corr: float = 0.0,
     mode: str | None = None,
+    mic_audio: Any = None,
+    spk_audio: Any = None,
+    sample_rate: int = 16000,
+    voice_over_media: bool | None = None,
 ) -> bool:
     """Convenience predicate for the loud-media circuit breaker.
 
-    Returns True when the capture should be blocked as ``loud_media_bleed``:
-    max_spk >= 0.16, smart mode, not Push-to-Talk, and the near-field voice
-    burst is NOT clearly above the bleed baseline AND uncorrelated with the
-    speaker envelope.
+    Evaluates AFTER echo subtraction when audio is supplied: returns True only
+    when subtraction cancels the clip down to background noise
+    (``voice_over_media=False``). When ``voice_over_media=True`` the gate passes.
+    Falls back to the envelope heuristic when no audio/echo verdict is given.
     """
     eff_mode = (mode or get_speaker_echo_mode()).strip().lower()
     if eff_mode != "smart" or is_ptt:
         return False
     if max_spk < 0.16:
         return False
+    if voice_over_media is None and mic_audio is not None and spk_audio is not None:
+        _, info = suppress_speaker_echo(mic_audio, spk_audio, sample_rate)
+        voice_over_media = bool(info.get("voice_over_media"))
+    if voice_over_media is not None:
+        return not bool(voice_over_media)
     p90_floor = max(0.012, float(bleed_baseline or 0.0) * 3.5)
     return not (voiced_p90 >= p90_floor and corr < 0.30)
