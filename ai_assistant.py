@@ -2965,7 +2965,10 @@ def is_auto_pass(text: str) -> bool:
         return False
     if is_capability_question(t):
         return True
-    if is_notification_recall_command(t):
+    if (
+        not _is_compound_app_notification_command(t)
+        and is_notification_recall_command(t)
+    ):
         return True
     try:
         if _memory.has_recent_pending_reply(10.0):
@@ -2979,6 +2982,29 @@ def _norm_intent_text(text: str) -> str:
     t = str(text or "").strip().lower()
     t = re.sub(r"[.,!?;:]+", " ", t)
     return re.sub(r"\s+", " ", t).strip()
+
+
+_NOTIFICATION_WORD_RE = re.compile(r"\bnotifications?\b", re.IGNORECASE)
+_APP_NOTIFICATION_ACTION_RE = re.compile(
+    r"\b(?:instagram|insta|whatsapp|discord|gmail)\b"
+    r"|\b(?:open|launch|start|go\s+to)\s+"
+    r"(?!(?:the\s+)?(?:notification|notifications)\b)[a-z][\w.-]*",
+    re.IGNORECASE,
+)
+
+
+def _is_compound_app_notification_command(text: str) -> bool:
+    """True for app/site actions that also mention notifications.
+
+    Example: "open instagram and check notifications" must go to DesktopEngine /
+    Skydive Vision instead of being hijacked by the local Windows wpndatabase
+    notification summary. Pure system queries ("check notifications",
+    "any new notifications") still use the fast local summary.
+    """
+    t = str(text or "")
+    if not _NOTIFICATION_WORD_RE.search(t):
+        return False
+    return bool(_APP_NOTIFICATION_ACTION_RE.search(t))
 
 _ACTIVE_WINDOW_CLOSE_PATTERNS = (
     r"\bclose(?:d)?\s+(?:the\s+)?(?:(?:current|this|active|foreground|open|selected|karan)\s+)?window\b",
@@ -3353,7 +3379,10 @@ def is_local_command_intent(text: str) -> bool:
         return True
     if (
         is_capability_question(low)
-        or is_notification_recall_command(low)
+        or (
+            not _is_compound_app_notification_command(low)
+            and is_notification_recall_command(low)
+        )
         or is_self_shutdown_command(low)
         or is_active_window_close_command(low)
         or is_thanks_command(low)
@@ -3639,7 +3668,13 @@ def _handle_command_impl(raw: str, detected_lang: str | None = None, _repaired: 
 
     # Lazy-loaded narrated message check, desktop automation,
     # coder relay, cloud job, ecosystem sync, and web intel handlers.
-    if handle_narrated_message_check(raw_clean, detected_lang=active_lang):
+    # Compound app/site commands that mention notifications belong to
+    # DesktopEngine / Skydive Vision, not the local wpndatabase summary.
+    compound_app_notification = _is_compound_app_notification_command(raw_clean)
+    if (
+        not compound_app_notification
+        and handle_narrated_message_check(raw_clean, detected_lang=active_lang)
+    ):
         return
     if handle_watcher_command(raw_clean, detected_lang=active_lang):
         return
@@ -3651,7 +3686,10 @@ def _handle_command_impl(raw: str, detected_lang: str | None = None, _repaired: 
         return
     if handle_desktop_automation(raw_clean, detected_lang=active_lang):
         return
-    if handle_notification_recall(raw_clean, detected_lang=active_lang):
+    if (
+        not compound_app_notification
+        and handle_notification_recall(raw_clean, detected_lang=active_lang)
+    ):
         return
     if handle_relay_command(raw_clean):
         return

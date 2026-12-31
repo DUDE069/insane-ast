@@ -39,6 +39,11 @@ GEMINI_STT_TIMEOUT_SECONDS = 6.0
 # Hard cap on Gemini STT network wait so slow cloud calls never stall the
 # fallback window (keeps local Whisper fallback snappy).
 _MAX_GEMINI_STT_TIMEOUT_SECONDS = 6.0
+# The Gemini API rejects a manually-set server deadline below 10s with
+# 400 INVALID_ARGUMENT ("Minimum allowed deadline is 10s"), so the per-request
+# HTTP timeout must stay at or above this while the local worker join enforces
+# the tight 6.0s wait.
+MIN_GEMINI_API_DEADLINE_MS = 10000
 ECHO_COOLDOWN_SECONDS = 0.65
 
 DEFAULT_LIVE_TRANSCRIPT_MODE = "gemini_chunked"
@@ -543,9 +548,12 @@ def reset_gemini_client() -> None:
 def encode_wav_pcm16(audio_np, sample_rate: int = 16000) -> bytes:
     """Encode float32 mono audio in memory as 16 kHz mono 16-bit PCM WAV."""
     import numpy as np  # lazy
+    # Handles float32/float64 cleaned_audio from audio_guard; non-finite
+    # samples are neutralized so int16 PCM is always valid.
     arr = np.asarray(audio_np, dtype=np.float32).reshape(-1)
     if arr.size == 0:
         raise ValueError("empty audio")
+    arr = np.nan_to_num(arr, copy=True, nan=0.0, posinf=1.0, neginf=-1.0)
     arr = np.clip(arr, -1.0, 1.0)
     pcm = (arr * 32767.0).astype("<i2").tobytes()
     buf = io.BytesIO()
@@ -597,10 +605,12 @@ def parse_stt_response(text: str) -> dict:
     data = json.loads(raw[start:end + 1])
     if not isinstance(data, dict):
         raise ValueError("STT response is not a JSON object")
+    if "raw_text" not in data and "english_text" not in data:
+        raise ValueError("STT JSON missing raw_text/english_text")
     raw_text = str(data.get("raw_text") or "").strip()
     english_text = str(data.get("english_text") or "").strip()
-    if not raw_text and not english_text:
-        raise ValueError("STT JSON missing raw_text/english_text")
+    # Per the STT prompt, silence/noise legitimately yields empty raw_text and
+    # english_text; that is a valid empty transcript, not a malformed payload.
     if not raw_text:
         raw_text = english_text
     if not english_text:
@@ -651,6 +661,16 @@ def _call_gemini_stt(wav_bytes: bytes,
         "max_output_tokens": 320,
         "response_mime_type": "application/json",
     }
+    # The client is built with the 6000ms STT timeout, but the API rejects
+    # any manual server deadline below 10s (400 INVALID_ARGUMENT). Override
+    # the deadline per request to the API minimum; the hard 6.0s worker join
+    # in transcribe_with_gemini still caps how long callers wait.
+    try:
+        config["http_options"] = types.HttpOptions(
+            timeout=max(MIN_GEMINI_API_DEADLINE_MS, _gemini_stt_http_timeout_ms())
+        )
+    except Exception:
+        pass
     response = None
     last_exc: BaseException | None = None
     for delay in (0.0, 0.8, 1.8):
@@ -934,13 +954,40 @@ def get_stt_provider() -> str:
     return p if p in ("gemini", "whisper") else DEFAULT_STT_PROVIDER
 
 
+def _extract_api_error_message(exc: BaseException | None) -> str:
+    """Pull the real API `message` field out of a google-genai APIError."""
+    if exc is None:
+        return ""
+    try:
+        attr_msg = getattr(exc, "message", None)
+    except Exception:
+        attr_msg = None
+    if isinstance(attr_msg, str) and attr_msg.strip():
+        return " ".join(attr_msg.split())
+    try:
+        details = getattr(exc, "details", None)
+    except Exception:
+        details = None
+    if isinstance(details, dict):
+        err = details.get("error") if isinstance(details.get("error"), dict) else details
+        if isinstance(err, dict):
+            val = err.get("message")
+            if isinstance(val, str) and val.strip():
+                return " ".join(val.split())
+    text = str(exc or "")
+    m = re.search(r"""['"]message['"]\s*:\s*(['"])(.*?)\1""", text, re.S)
+    if m:
+        return " ".join(m.group(2).split())
+    return ""
+
+
 def _short_gemini_failure_reason(exc: BaseException | None = None,
                                  fallback_text: str = "") -> str:
     """Short failure reason for the Live Console fallback line.
 
     Known cases collapse to one token (`timeout`, `429`, `503`, `auth`);
-    anything else keeps the exact exception class + first 60 chars of detail
-    (e.g. `ClientError: 400 INVALID_ARGUMENT ...`) instead of a vague `error`.
+    API errors use the actual `message` field (e.g. `ClientError: 400 ...`)
+    capped at 90 chars, never the raw `{'error': {'code': 400, ...` prefix.
     """
     exc_str = " ".join(str(exc or "").split())
     msg = f"{type(exc).__name__ if exc is not None else ''} {exc_str} {fallback_text or ''}".lower()
@@ -955,6 +1002,19 @@ def _short_gemini_failure_reason(exc: BaseException | None = None,
     if "auth" in msg or "401" in msg or "unauthenticated" in msg:
         return "auth"
     name = type(exc).__name__ if exc is not None else ""
+    api_message = _extract_api_error_message(exc)
+    if api_message:
+        code = None
+        for attr in ("code", "status_code"):
+            try:
+                code = getattr(exc, attr, None)
+            except Exception:
+                code = None
+            if code is not None:
+                break
+        parts = [p for p in (name, str(code) if code is not None else "", api_message) if p]
+        detail = " ".join(" ".join(parts).split())[:90].strip()
+        return detail or name or "GeminiError"
     fallback_clean = " ".join(str(fallback_text or "").split())
     if exc is not None:
         if exc_str:
@@ -967,7 +1027,7 @@ def _short_gemini_failure_reason(exc: BaseException | None = None,
             detail = fallback_clean or name
     else:
         detail = fallback_clean or name
-    detail = detail[:60].strip()
+    detail = detail[:90].strip()
     return detail or name or "GeminiError"
 
 
